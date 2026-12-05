@@ -19,17 +19,21 @@
  *   2. Lift on, wait for the skirt to inflate.
  *   3. CRUISE: drive forward, holding the heading with the gyro (PID on yaw)
  *      and cancelling side drift with the accelerometer.
- *   4. Stop when one of these happens:
- *        - obstacle / wall ahead (US, with the predicted slide distance)
- *        - impact (IMU forward deceleration spike)
- *        - stuck (US distance ahead not shrinking while thrusting)
- *      BRAKE: thrust off + lift off (the skirt drags on the floor).
- *   5. SCAN: craft resting on the floor, the servo sweeps the fan (and the
- *      US sensor on it) from -SCAN_MAX_DEG to +SCAN_MAX_DEG and measures the
- *      free distance ("slack") in each direction. Best direction = most
- *      slack, with a small penalty for large turns. After "stuck"/"impact",
- *      straight ahead is not allowed (something the US cannot see is there).
- *      Nothing free anywhere: turn 180 deg and scan again.
+ *   4. Distance straight ahead (US, fan centred) > US_STOP_CM: keep going.
+ *      <= US_APPROACH_CM: approach brake (thrust off + LIFT OFF, the skirt
+ *      drags) to kill the cruise speed. Once still: if still > US_STOP_CM,
+ *      re-lift and CREEP forward (no approach brake), thrust adjusted to
+ *      hold CREEP_SPEED_MPS (a fixed low PWM may not move the craft).
+ *      <= US_STOP_CM: BRAKE (thrust off + lift off), then scan.
+ *      (Extra stop reasons, off by default: STOP_PREDICT_SLIDE,
+ *      IMPACT_DETECT_ENABLE, STUCK_DETECT_ENABLE.)
+ *   5. SCAN 180 deg: craft resting on the floor, the servo sweeps the fan
+ *      (and the US sensor on it) from -90 to +90 deg in SCAN_STEP_DEG steps.
+ *      Choose the direction with the highest clear distance, even if none
+ *      is above US_STOP_CM.
+ *      Dead-loop avoidance: a heading that led nowhere (stopped again
+ *      within ADVANCE_OK_MS) is remembered and avoided by the next scans;
+ *      after ESCAPE_AFTER blocked scans in a row, turn around 180 deg.
  *   6. RELIFT, ROTATE in place to the chosen direction, back to 3.
  *   The run ends after RUN_MAX_MS (0 = never).
  *
@@ -56,7 +60,7 @@
    1 = bench test: fans OFF, servo performs heading hold, US + IMU
        printed. Use it to check every sign below before running.
    ============================================================ */
-#define APP_MODE                0
+#define APP_MODE                1
 
 /* ============================================================
    PINS
@@ -106,7 +110,11 @@
    200/255 * 16.8 V = 13.2 V. With a 3S pack (12.6 V max) it can be 255.
    ============================================================ */
 #define THRUST_CRUISE_PWM       255U    // straight lanes
-#define THRUST_APPROACH_PWM     100U    // end wall in US range: slow down
+#define THRUST_CREEP_PWM        120U    // creeping from US_APPROACH_CM to US_STOP_CM:
+                                        // START value, then adjusted to hold:
+#define CREEP_SPEED_MPS         0.15f   // wanted creep speed (US closing speed)
+#define CREEP_PWM_STEP          8.0f    // PWM change per US reading (~every 60 ms)
+#define CREEP_PWM_MIN           60U
 #define THRUST_TURN_PWM         255U    // turning in place (fan at 90 deg)
 #define THRUST_MAX_PWM          255U
 
@@ -120,6 +128,19 @@
 #define SERVO_CRUISE_MAX_DEG    35.0f   // limit while driving straight
 
 /* ============================================================
+   CRUISE STEERING
+   The US sensor turns with the fan. If the servo steers the HULL, the beam
+   swings and sees the side walls -> false stops / scans.
+   1: the IMU keeps the FAN + SENSOR pointing along the heading
+      (servo = -hull error). The hull is only corrected (PID) when it is
+      more than HULL_MAX_DEG off, until it is back within HULL_OK_DEG.
+   0: the IMU keeps the HULL on the heading (PID), beam swings with it.
+   ============================================================ */
+#define CRUISE_HOLD_SENSOR      1
+#define HULL_MAX_DEG            30.0f
+#define HULL_OK_DEG             10.0f
+
+/* ============================================================
    HEADING CONTROL (servo deflection in deg)
    ============================================================ */
 #define KP_YAW                  2.0f    // deg servo / deg heading error
@@ -129,7 +150,7 @@
 #define I_ZONE_DEG              10.0f   // integrate only when |error| below
 
 // Side-drift cancellation: aim slightly into the drift.
-#define LAT_CORR_ENABLE         1
+#define LAT_CORR_ENABLE         0       // off for now (no lateral displacement)
 #define K_LAT_DEG_PER_MPS       40.0f   // heading offset per m/s of side speed
 #define LAT_MAX_DEG             8.0f
 #define LAT_LEAK_TAU_S          1.5f    // leaky integrator (kills accel drift)
@@ -137,21 +158,38 @@
 #define LAT_SETTLE_MS           600U    // ignore after a turn
 
 /* ============================================================
-   SCAN (find the direction with the most slack)
+   SCAN 180 deg (find the direction with the highest clear distance)
    Angles are SERVO angles; the US beam then points at
    US_BEAM_SIGN * angle relative to the nose.
    ============================================================ */
-#define SCAN_MAX_DEG            80.0f   // sweep -80 .. +80
-#define SCAN_STEP_DEG           20.0f   // -> 9 positions
-#define SCAN_POSITIONS          ((uint8_t)(2.0f * SCAN_MAX_DEG / SCAN_STEP_DEG + 1.5f))
-#define SCAN_FIRST_SETTLE_MS    400U    // servo travel from centre to the first angle
+#define SCAN_HALF_DEG           90      // sweep -90 .. +90 (integer, deg)
+#define SCAN_STEP_DEG           15      // step (integer, must divide SCAN_HALF_DEG)
+#define SCAN_POSITIONS          (2 * SCAN_HALF_DEG / SCAN_STEP_DEG + 1)
+#if (SCAN_HALF_DEG % SCAN_STEP_DEG) != 0
+#error "SCAN_STEP_DEG must divide SCAN_HALF_DEG"
+#endif
+// 0: each direction scored by its own reading.
+// n: a direction is only as clear as the lowest of itself and n neighbours
+//    on each side (the hull is wider than the US beam: a ray can slip past
+//    an obstacle corner the hull would hit).
+#define SCAN_CORRIDOR           0
+#define SCAN_FIRST_SETTLE_MS    450U    // servo travel from centre to -90
 #define SCAN_SETTLE_MS          150U    // servo travel between two angles
 #define SCAN_READINGS           3       // US readings per angle (median)
 #define SCAN_POS_TIMEOUT_MS     700U    // give up on missing readings
-#define SCAN_TURN_PENALTY       0.2f    // cm of slack lost per deg of turn: on a
-                                        // near tie, prefer going straight-ish
-#define SCAN_MIN_SLACK_CM       (US_STOP_CM + 30.0f)  // less than this: blocked
-#define SCAN_STUCK_EXCLUDE_DEG  25.0f   // after stuck/impact: ignore |angle| below
+#define SCAN_TIE_CM             2.0f    // closer than this = tie: smaller turn wins
+#define SCAN_STUCK_EXCLUDE_DEG  25      // after stuck/impact: ignore |angle| below
+
+/* ============================================================
+   DEAD-LOOP AVOIDANCE
+   ============================================================ */
+#define ADVANCE_OK_MS           1500U   // leg (from the turn to the next scan,
+                                        // creeping included) shorter than this
+                                        // = that heading led nowhere
+#define FAIL_MEMORY             4       // dead-end headings remembered
+#define FAIL_TOL_DEG            20.0f   // scan avoids directions this close to one
+#define ESCAPE_AFTER            3       // blocked scans in a row (best clear
+                                        // <= US_STOP_CM) -> turn around 180 deg
 
 /* ============================================================
    ROTATE (in place, to the chosen direction)
@@ -174,8 +212,12 @@
 /* ============================================================
    CRUISE: stuck detection, run length
    ============================================================ */
+// Stop + scan ONLY when the distance ahead is <= US_STOP_CM; otherwise keep
+// going straight on the IMU heading. The extra stop reasons below are off.
+#define STOP_PREDICT_SLIDE      0       // 1: stop earlier by the predicted slide
+#define STUCK_DETECT_ENABLE     0       // 1: also stop when no progress ahead
 #define ADVANCE_MIN_MS          800U    // after a rotate: no stuck/impact check
-#define PROG_WINDOW_MS          1500U   // stuck if, over this window, the US
+#define PROG_WINDOW_MS         1500U   // stuck if, over this window, the US
 #define PROG_MIN_CM             5.0f    // distance ahead shrank less than this
 #define RUN_MAX_MS              0UL     // stop everything after this (0 = never)
 
@@ -185,8 +227,9 @@
    the distance between the sensor and the bow. Tune on the track.
    HC-SR04: valid ~2..400 cm, 15 deg cone.
    ============================================================ */
-#define US_APPROACH_CM          100.0f   // start slowing down
-#define US_STOP_CM              75.0f   // wanted gap (seen by the sensor) once
+#define US_APPROACH_CM          100.0f  // cut lift + thrust here (approach brake),
+                                        // then creep to US_STOP_CM
+#define US_STOP_CM              25.0f   // wanted gap (seen by the sensor) once
                                         // STOPPED. Increase to stop farther.
 #define US_CONFIRM_COUNT        1       // consecutive NEW readings required
                                         // (one reading every US_PERIOD_MS; the
@@ -210,10 +253,13 @@
 #endif
 // Sensor on the fan. Rear pusher fan: to turn LEFT the fan face turns
 // RIGHT, so the beam looks right: -1. Fan at the front pulling: +1.
-#define US_BEAM_SIGN            (-1)
+// This craft: the fan is at the FRONT (it moves toward the fan side) -> +1.
+// Check: APP_MODE 1, servo deflected so the craft would turn LEFT (srv > 0):
+// the sensor must look to the LEFT of the nose.
+#define US_BEAM_SIGN            (1)
 
 // Wall impact backup (IMU): forward deceleration spike.
-#define IMPACT_DETECT_ENABLE    1
+#define IMPACT_DETECT_ENABLE    0       // 1: also stop on an impact
 #define IMPACT_G                0.60f
 #define IMPACT_COUNT            2       // consecutive samples
 
@@ -609,6 +655,15 @@ static bool US_Update(uint32_t now)
 	return fresh;
 }
 
+// a - b wrapped to -180..+180 deg (yaw is continuous, not wrapped).
+static float AngleDiff(float a, float b)
+{
+	float d = fmodf(a - b, 360.0f);
+	if (d >  180.0f) d -= 360.0f;
+	if (d < -180.0f) d += 360.0f;
+	return d;
+}
+
 // Value added to the filter by the last US_Update() that returned true.
 static float US_Last(void)
 {
@@ -870,15 +925,27 @@ int main(void)
 	float heading = 0.0f;           // heading held while cruising
 	float target = 0.0f;            // current heading set point
 	bool stop_stuck = false;        // last stop was stuck/impact (not obstacle)
-	bool rescan = false;            // turning around because all was blocked
+	// dead-loop avoidance
+	float failed_hdg[FAIL_MEMORY];  // headings that led nowhere
+	uint8_t n_failed = 0, failed_next = 0;
+	uint8_t blocked_count = 0;      // blocked scans in a row
 
 	// cruise
 	uint8_t confirm = 0;
 	uint8_t impact = 0;
+	uint8_t cruise_fresh = 0;       // fresh US readings since entering cruise
+	bool creep = false;             // cruising slowly to US_STOP_CM (no approach brake)
+	bool creep_next = false;        // next cruise starts in creep mode
+	float creep_pwm = (float)THRUST_CREEP_PWM;  // adaptive creep thrust
+	bool hull_fix = false;          // cruise: hull too far off, PID on the hull
+	bool stop_approach = false;     // last brake was the approach brake
+	uint32_t t_leg = 0;             // when this heading was started (after a scan)
 	float v_close = 0.0f;           // closing speed on what is ahead (m/s)
 	float prev_fwd = US_NONE_CM;
 	uint32_t t_prog = 0;            // progress window start (0 = not started)
 	float d_prog = 0.0f;
+	(void)impact; (void)t_prog; (void)d_prog;   // unused when options are off
+	(void)hull_fix;
 	// spool
 	float hover_sum_lat = 0.0f, hover_sum_fwd = 0.0f;
 	uint16_t hover_n = 0;
@@ -889,7 +956,7 @@ int main(void)
 	uint32_t t_pos = 0;
 	uint8_t n_samples = 0;
 	float samples[SCAN_READINGS];
-	float best_score = 0.0f, best_angle = 0.0f, best_d = 0.0f;
+	float scan_d[SCAN_POSITIONS];   // free distance measured at each angle
 	float scan_yaw = 0.0f;
 	// rotate
 	uint32_t t_stuck = 0;
@@ -943,15 +1010,44 @@ int main(void)
 				}
 				yaw_integral = 0.0f;
 				heading = imu.yaw_deg;
+				t_leg = now;
 				go_cruise = true;
 			}
 			break;
 
 		case ST_CRUISE: {
 			target = heading;
+#if CRUISE_HOLD_SENSOR
+			{
+				float hull_err = AngleDiff(heading, imu.yaw_deg);
+				if (!hull_fix && fabsf(hull_err) > HULL_MAX_DEG) hull_fix = true;
+				if ( hull_fix && fabsf(hull_err) < HULL_OK_DEG)  hull_fix = false;
+				if (hull_fix) {
+					servo = Heading_Control(target, false, false);   // bring the hull back
+				} else {
+					// Beam direction = yaw + US_BEAM_SIGN * servo = heading.
+					servo = (float)US_BEAM_SIGN * hull_err;
+				}
+			}
+#else
 			servo = Heading_Control(target, in_state > LAT_SETTLE_MS, true);
-			thrust = THRUST_CRUISE_PWM;
-			if (fwd_ok && fwd_cm < US_APPROACH_CM) thrust = THRUST_APPROACH_PWM;
+#endif
+
+			// Fan just came back to the centre: wait until the US filter only
+			// holds readings taken straight ahead before deciding to go.
+			if (us_new && cruise_fresh < US_MEDIAN_N) cruise_fresh++;
+			if (cruise_fresh < US_MEDIAN_N) {
+				thrust = 0;
+				break;
+			}
+			if (cruise_fresh == US_MEDIAN_N) {
+				// First decision: already close (just turned, or stopped by
+				// the approach brake): creep, no approach brake.
+				cruise_fresh++;
+				if (fwd_ok && fwd_cm <= US_APPROACH_CM) creep = true;
+			}
+
+			thrust = creep ? THRUST_CREEP_PWM : THRUST_CRUISE_PWM;
 
 			// Closing speed from consecutive US readings (filtered).
 			if (us_new) {
@@ -963,31 +1059,55 @@ int main(void)
 					if (v <= V_CLOSE_MAX_MPS) v_close = 0.5f * v_close + 0.5f * v;
 				}
 				prev_fwd = valid ? fwd_cm : US_NONE_CM;
+
+				// Creep: adjust the thrust to hold CREEP_SPEED_MPS. A fixed low
+				// PWM may not move the craft at all (friction, battery level).
+				if (creep && valid) {
+					if (v_close < 0.7f * CREEP_SPEED_MPS)      creep_pwm += CREEP_PWM_STEP;
+					else if (v_close > 1.3f * CREEP_SPEED_MPS) creep_pwm -= CREEP_PWM_STEP;
+					if (creep_pwm < (float)CREEP_PWM_MIN)        creep_pwm = (float)CREEP_PWM_MIN;
+					if (creep_pwm > (float)THRUST_CRUISE_PWM)    creep_pwm = (float)THRUST_CRUISE_PWM;
+				}
 			}
+			if (creep) thrust = (uint8_t)creep_pwm;
 			float d_slide_cm = (v_close * BRAKE_LAG_S +
 			                    v_close * v_close / (2.0f * BRAKE_A_MPS2)) * 100.0f;
 
 			bool stop = false, stuck = false;
 			const char *why = "";
 
-			// Obstacle / wall ahead (always checked).
-			if (us_new && fwd_ok && fwd_cm - d_slide_cm < US_STOP_CM) {
+			// Obstacle / wall ahead: the ONLY reason to stop and scan
+			// (unless STOP_PREDICT_SLIDE / IMPACT / STUCK are enabled).
+#if STOP_PREDICT_SLIDE
+			float d_stop = fwd_cm - d_slide_cm;
+#else
+			float d_stop = fwd_cm;
+#endif
+			bool approach = false;
+			if (us_new && fwd_ok && d_stop <= US_STOP_CM) {
 				if (++confirm >= US_CONFIRM_COUNT) { stop = true; why = "obstacle"; }
 			} else if (us_new && fwd_ok) {
 				confirm = 0;
+			}
+			// Approach brake: lift off from US_APPROACH_CM to kill the speed.
+			if (!stop && !creep && us_new && fwd_ok && fwd_cm <= US_APPROACH_CM) {
+				stop = true;
+				approach = true;
+				why = "approach";
 			}
 
 			if (in_state > ADVANCE_MIN_MS) {
 #if IMPACT_DETECT_ENABLE
 				// Obstacle strips also jolt the craft: only believe an impact
 				// when the US does not clearly see open space ahead.
-				bool us_clear = fwd_ok && fwd_cm >= US_APPROACH_CM;
+				bool us_clear = fwd_ok && fwd_cm >= US_APPROACH_CM;   // clear ahead
 				if (imu.a_fwd_g < -IMPACT_G && !us_clear) {
 					if (++impact >= IMPACT_COUNT) { stop = true; stuck = true; why = "impact"; }
 				} else {
 					impact = 0;
 				}
 #endif
+#if STUCK_DETECT_ENABLE
 				// Stuck: thrusting but the distance ahead does not shrink.
 				// Only measurable when something is in US range.
 				if (us_new) {
@@ -1001,10 +1121,24 @@ int main(void)
 						t_prog = now; d_prog = fwd_cm;
 					}
 				}
+#endif
 			}
 
 			if (stop) {
 				stop_stuck = stuck;
+				stop_approach = approach;
+				if (approach) {
+					// Not a scan stop: nothing to judge about this heading yet.
+				} else if ((uint32_t)(now - t_leg) < ADVANCE_OK_MS) {
+					// Got nowhere this way: remember it, the next scans avoid it.
+					failed_hdg[failed_next] = heading;
+					failed_next = (uint8_t)((failed_next + 1U) % FAIL_MEMORY);
+					if (n_failed < FAIL_MEMORY) n_failed++;
+				} else {
+					// Real progress: old dead ends are behind us.
+					n_failed = 0;
+					blocked_count = 0;
+				}
 				Lift_Set(false);            // brake: the skirt drags on the floor
 				t_still = 0;
 				st = ST_BRAKE;
@@ -1025,15 +1159,26 @@ int main(void)
 			bool stopped = in_state > BRAKE_MIN_MS && t_still != 0 &&
 			               (uint32_t)(now - t_still) >= STOPPED_HOLD_MS;
 			if (stopped || in_state > BRAKE_MAX_MS) {
-				scan_i = 0;
-				n_samples = 0;
-				best_score = -1.0e9f;
-				best_angle = 0.0f;
-				best_d = 0.0f;
-				scan_yaw = imu.yaw_deg;
-				t_pos = now;
-				st = ST_SCAN;
-				t_state = now;
+				if (stop_approach && !(fwd_ok && fwd_cm <= US_STOP_CM)) {
+					// Approach brake done, obstacle not reached yet: re-lift
+					// and creep the rest of the way on the same heading.
+					stop_approach = false;
+					creep_next = true;
+					target = heading;
+					Lift_Set(true);
+					st = ST_RELIFT;
+					t_state = now;
+					snprintf(msg, sizeof(msg), "Creep from us=%d\r\n", (int)fwd_cm);
+					UART_Puts(msg);
+				} else {
+					stop_approach = false;
+					scan_i = 0;
+					n_samples = 0;
+					scan_yaw = imu.yaw_deg;
+					t_pos = now;
+					st = ST_SCAN;
+					t_state = now;
+				}
 			}
 			break;
 		}
@@ -1041,8 +1186,8 @@ int main(void)
 		case ST_SCAN: {
 			// Lift off, thrust off: the craft rests on the floor and does not
 			// move while the fan + US sensor sweep.
-			limit = SERVO_MAX_DEG;
-			float ang = -SCAN_MAX_DEG + (float)scan_i * SCAN_STEP_DEG;
+			limit = (float)SCAN_HALF_DEG;
+			float ang = (float)(-SCAN_HALF_DEG + (int16_t)scan_i * SCAN_STEP_DEG);
 			servo = ang;
 			target = scan_yaw + (float)US_BEAM_SIGN * ang;   // telemetry: where it looks
 			uint32_t settle = (scan_i == 0U) ? SCAN_FIRST_SETTLE_MS : SCAN_SETTLE_MS;
@@ -1062,16 +1207,9 @@ int main(void)
 					for (uint8_t k = 1; k < n_samples; k++) if (samples[k] < d) d = samples[k];
 				}
 				if (d >= US_NONE_CM) d = US_MAX_CM + 1.0f;   // nothing in range: wide open
-				bool excluded = stop_stuck && fabsf(ang) < SCAN_STUCK_EXCLUDE_DEG;
-				float score = d - SCAN_TURN_PENALTY * fabsf(ang);
-				if (!excluded && score > best_score) {
-					best_score = score;
-					best_angle = ang;
-					best_d = d;
-				}
-				snprintf(msg, sizeof(msg), "  scan srv=%d beam=%d d=%d%s\r\n",
-				         (int)ang, (int)((float)US_BEAM_SIGN * ang), (int)d,
-				         excluded ? " (excluded)" : "");
+				scan_d[scan_i] = d;
+				snprintf(msg, sizeof(msg), "  scan srv=%d beam=%d d=%d\r\n",
+				         (int)ang, (int)((float)US_BEAM_SIGN * ang), (int)d);
 				UART_Puts(msg);
 
 				scan_i++;
@@ -1079,18 +1217,66 @@ int main(void)
 				t_pos = now;
 				if (scan_i >= SCAN_POSITIONS) {
 					n_scans++;
-					if (best_d >= SCAN_MIN_SLACK_CM) {
-						target = scan_yaw + (float)US_BEAM_SIGN * best_angle;
-						rescan = false;
-						snprintf(msg, sizeof(msg), "Go: turn %d deg, slack %d cm\r\n",
-						         (int)((float)US_BEAM_SIGN * best_angle), (int)best_d);
-					} else {
+					// Choose the highest clear distance.
+					// Pass 0: skip directions near a remembered dead end.
+					// Pass 1 (only if pass 0 found nothing): allow them.
+					float best_d = -1.0f, best_beam = 0.0f;
+					float clr[SCAN_POSITIONS];      // -1 = not allowed
+					for (uint8_t pass = 0; pass < 2U && best_d < 0.0f; pass++) {
+						for (uint8_t i = 0; i < SCAN_POSITIONS; i++) {
+							clr[i] = -1.0f;
+							float a = (float)(-SCAN_HALF_DEG + (int16_t)i * SCAN_STEP_DEG);
+							float beam = (float)US_BEAM_SIGN * a;       // + = left
+							if (stop_stuck && fabsf(a) < (float)SCAN_STUCK_EXCLUDE_DEG) continue;
+							if (pass == 0U) {
+								bool avoid = false;
+								for (uint8_t f = 0; f < n_failed; f++)
+									if (fabsf(AngleDiff(scan_yaw + beam, failed_hdg[f])) < FAIL_TOL_DEG)
+										avoid = true;
+								if (avoid) continue;
+							}
+							float clear = scan_d[i];
+							for (int8_t k = -SCAN_CORRIDOR; k <= SCAN_CORRIDOR; k++) {
+								int16_t j = (int16_t)i + k;
+								if (j < 0 || j >= (int16_t)SCAN_POSITIONS) continue;
+								if (scan_d[j] < clear) clear = scan_d[j];
+							}
+							clr[i] = clear;
+							if (clear > best_d) best_d = clear;
+						}
+					}
+					// Among directions within SCAN_TIE_CM of the best, the
+					// smallest turn wins.
+					float best_turn = 1000.0f;
+					for (uint8_t i = 0; i < SCAN_POSITIONS; i++) {
+						if (clr[i] < 0.0f || clr[i] < best_d - SCAN_TIE_CM) continue;
+						float beam = (float)US_BEAM_SIGN *
+						             (float)(-SCAN_HALF_DEG + (int16_t)i * SCAN_STEP_DEG);
+						if (fabsf(beam) < best_turn) {
+							best_turn = fabsf(beam);
+							best_beam = beam;
+						}
+					}
+					if (best_d < 0.0f) best_d = 0.0f;
+
+					bool blocked = best_d <= US_STOP_CM;
+					if (blocked) blocked_count++;
+					else         blocked_count = 0;
+
+					if (blocked && blocked_count >= ESCAPE_AFTER) {
+						// Same dead end again and again: look the other way.
 						target = scan_yaw + 180.0f;
-						rescan = true;
-						snprintf(msg, sizeof(msg), "Blocked (best %d cm): turn around\r\n",
+						blocked_count = 0;
+						snprintf(msg, sizeof(msg), "Dead end (best %d cm): turn around\r\n",
 						         (int)best_d);
+					} else {
+						target = scan_yaw + best_beam;
+						snprintf(msg, sizeof(msg), "Go: turn %d deg (+ = left), clear %d cm%s\r\n",
+						         (int)best_beam, (int)best_d, blocked ? " (blocked)" : "");
 					}
 					UART_Puts(msg);
+					t_leg = now;
+					creep_next = false;
 					Lift_Set(true);
 					st = ST_RELIFT;
 					t_state = now;
@@ -1102,7 +1288,7 @@ int main(void)
 		case ST_RELIFT:
 			// Lift back on, let the skirt inflate before moving.
 			if (in_state > LIFT_RESPOOL_MS) {
-				if (fabsf(target - imu.yaw_deg) < TURN_DONE_DEG && !rescan) {
+				if (fabsf(target - imu.yaw_deg) < TURN_DONE_DEG) {
 					heading = target;
 					go_cruise = true;       // already facing the best way
 				} else {
@@ -1151,18 +1337,8 @@ int main(void)
 
 			if ((fabsf(err) < TURN_DONE_DEG && t_kick == 0) || in_state > TURN_TIMEOUT_MS) {
 				t_kick = 0;
-				if (rescan) {
-					// Turned around because everything was blocked: look again.
-					rescan = false;
-					stop_stuck = false;
-					Lift_Set(false);
-					t_still = 0;
-					st = ST_BRAKE;
-					t_state = now;
-				} else {
-					heading = target;
-					go_cruise = true;
-				}
+				heading = target;
+				go_cruise = true;
 			}
 			break;
 		}
@@ -1182,6 +1358,11 @@ int main(void)
 			target = heading;
 			confirm = 0;
 			impact = 0;
+			cruise_fresh = 0;
+			creep = creep_next;
+			creep_pwm = (float)THRUST_CREEP_PWM;
+			hull_fix = false;
+			creep_next = false;
 			v_close = 0.0f;
 			prev_fwd = US_NONE_CM;
 			t_prog = 0;

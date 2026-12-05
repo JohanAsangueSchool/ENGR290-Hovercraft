@@ -41,21 +41,10 @@ int main(void)
 	
     PORTD |= (1 << PD4);
     Servo_SetAngle(90);
-	OCR0A = 200;
+	OCR0A = 255;
 	
     while (0)
     {
-	    Servo_SetAngle(90);
-	    OCR0A = 255;
-		_delay_ms(2500);
-		OCR0A = 0;
-		_delay_ms(2500);
-		Servo_SetAngle(180);
-		_delay_ms(50);
-		OCR0A = 255;
-		_delay_ms(1500);
-		OCR0A = 0;
-		_delay_ms(1500);
     }
 }
 

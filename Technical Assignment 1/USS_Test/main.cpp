@@ -92,7 +92,7 @@ void USS_Trigger() {
 
 void Servo_Init() {
 	DDRB |= (1 << PB1);
-	ICR1 = TIMER1_TOP;
+	ICR1 = OVERFLOW_TOP;
 	TCCR1A |= (1 << COM1A1) | (1 << WGM11);
 	TCCR1B |= (1 << WGM13) | (1 << WGM12) | (1 << CS11) | (1 << CS10);
 }
