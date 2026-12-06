@@ -10,18 +10,21 @@
  *           craft STOPS there. Stopped too far: creep (slow) the rest.
  *           Stalled on the way (speed ~0, e.g. rubbing a side wall):
  *           re-centre in the lane with a REPOS_ANGLE_DEG diagonal.
+ *   At a LANE END (heading = lane heading):
  *   SCAN    craft resting: look left and right (fan + US at +-90 deg).
  *           The side with the most free way is chosen.
- *   ROTATE  90 deg toward it, fan at a full 90 deg. Lift + thrust are cut
- *           when the yaw rate says the craft will coast to exactly 90 deg
- *           (the coast is measured every time to learn the braking).
- *           Closed loop on the IMU yaw only: once stopped, more than
- *           TURN_OK_DEG off -> correction spin, until on the heading.
+ *   At the CROSSING END (heading = lane heading +-90, half a U-turn done):
+ *           no scan: the other 90 deg the SAME way completes the 180.
+ *   ROTATE  90 deg, fan at a full 90 deg. Lift + thrust are cut when the
+ *           yaw rate says the craft will coast to exactly 90 deg (the coast
+ *           is measured every time to learn the braking). The rotation is
+ *           measured with the IMU from the yaw at its start (raw, no wrap):
+ *           once stopped, more than TURN_OK_DEG off -> correction spin.
  *           No US / scan is used during a rotation.
  *   ...back to CRUISE on the new heading (old heading +-90: no drift adds
  *   up from one turn to the next).
  *
- * The run ends at the wall after TOTAL_ROTATIONS rotations, or when a
+ * The run ends at the lane end after TOTAL_UTURNS U-turns, or when a
  * scan finds no free side, or after RUN_MAX_MS.
  *
  * Hardware (same wiring as Track_Run)
@@ -46,6 +49,7 @@
 #include <avr/interrupt.h>
 #include <util/delay.h>
 #include <util/atomic.h>
+#include <avr/pgmspace.h>
 
 /* ============================================================
    MODE
@@ -58,8 +62,8 @@
 /* ============================================================
    RUN
    ============================================================ */
-#define TOTAL_ROTATIONS         6           // 3 U-turns = 6 x 90 deg; at the wall
-                                            // after the last one: finished
+#define TOTAL_UTURNS            3           // U-turns (2 x 90 deg each); at the lane
+                                            // end after the last one: finished
 #define RUN_MAX_MS              180000UL    // competition limit: stop everything
 
 /* ============================================================
@@ -161,10 +165,18 @@
                                             // off the axis (it would see a side wall)
 #define US_FRESH_PINGS          4U          // new pings after a servo move (median of 3)
 
-#define BRAKE_A_INIT            1.5f        // m/s^2
+#define BRAKE_A_INIT            1.0f        // m/s^2 (cautious: stopping short only
+                                            // costs a creep, a late brake a wall hit)
 #define BRAKE_A_MIN             0.4f
 #define BRAKE_A_MAX             5.0f
-#define BRAKE_LAG_S             0.15f       // US delay (median) + skirt collapse
+#define BRAKE_LAG_S             0.25f       // US delay (median of 3 + speed filter)
+                                            // + skirt collapse
+// A slide that ended ON the wall (impact, or stopped closer than
+// WALL_CONTACT_CM) is cut short by the wall: learning from it would make
+// the braking look stronger and the next brake even later. Instead the
+// braking estimate is lowered by IMPACT_BRAKE_FACTOR (brake earlier).
+#define WALL_CONTACT_CM         15.0f
+#define IMPACT_BRAKE_FACTOR     0.7f
 #define V_MAX_MPS               3.0f
 
 // "Still": after every cut of lift + thrust (end of a cruise, end of a
@@ -184,6 +196,14 @@
 #define SIDE_OPEN_MIN_CM        45.0f       // best side must be farther than this,
                                             // else no free way: end of the run
 #define SCAN_LOOK_MAX_MS        1500U       // per side
+#define SCAN_DELAY_MS           800U        // extra wait once still, before the
+                                            // servo sweeps (rotation really over)
+#define ROT_END_DELAY_MS        500U        // extra wait after a rotation, before
+                                            // anything else starts
+// A side with NO echo counts as blocked (0 cm): a wall very close or at an
+// angle often returns no echo, while a real opening (a lane, <= 2.4 m)
+// always gives one. (Counting it as wide open made the craft turn into
+// the blocked side.)
 
 /* ============================================================
    ROTATE 90 deg
@@ -197,12 +217,14 @@
 #define TURN_BEAM_DEG           90.0f       // fan angle while rotating (full)
 #define TURN_DONE_DEG           3.0f        // remaining angle: cut anyway
 #define TURN_LAG_S              0.25f
-#define TURN_ALPHA_INIT_DPS2    600.0f      // first guess of the rotation braking
-                                            // (high = cut late: a short stop is
-                                            // fixed by a correction spin)
+#define YAW_ACC_FILTER          0.2f        // yaw acceleration low-pass (per 10 ms)
+#define TURN_ALPHA_INIT_DPS2    300.0f      // first guess of the rotation braking
+                                            // (low = cut early: stopping short is
+                                            // fixed by a small correction spin,
+                                            // over-turning needs a reverse spin)
 #define TURN_ALPHA_MIN_DPS2     100.0f
 #define TURN_ALPHA_MAX_DPS2     3000.0f
-#define TURN_LEAD_MAX_DEG       30.0f       // safety cap on the lead
+#define TURN_LEAD_MAX_DEG       60.0f       // safety cap on the lead
 // Closed loop on the IMU yaw: after each cut + coast the error is checked;
 // more than TURN_OK_DEG off -> another (correction) spin toward the target.
 // CRUISE only starts once the IMU says the rotation is done.
@@ -210,7 +232,10 @@
 #define TURN_MAX_SPINS          5U
 #define TURN_FINE_DEG           30.0f       // error below this: gentler correction
 #define TURN_FINE_PWM           170U
-#define TURN_WRONG_DEG          12.0f       // rotating away this much: flip the fan side
+#define TURN_WRONG_DEG          25.0f       // rotating away this much under thrust
+#define TURN_WRONG_DPS          20.0f       // ... and still at this rate: flip the
+                                            // fan side (a short wobble when the
+                                            // lift fan starts must not flip it)
 #define TURN_TIMEOUT_MS         5000U
 #define TURN_STALL_MS           700U        // heading moved less than TURN_STALL_DEG
 #define TURN_STALL_DEG          4.0f        // in this time: stuck
@@ -242,11 +267,11 @@
 #define REPOS_ENABLE            1
 #define REPOS_AFTER_MS          2000U
 #define REPOS_V_STALL_MPS       0.10f
-#define REPOS_HOLD_MS           600U
+#define REPOS_HOLD_MS           1800U       // stalled this long before the side scan
 #define REPOS_ANGLE_DEG         30.0f
 #define REPOS_V_MPS             0.25f
 #define REPOS_MIN_OFF_CM        8.0f        // already this close to the centre: no move
-#define REPOS_MIN_FWD_CM        120.0f      // only this far from the wall ahead
+#define REPOS_MIN_FWD_CM        50.0f       // only while the wall ahead is farther
 #define REPOS_MAX_MS            3000U
 #define REPOS_MAX_PER_CRUISE    3U
 
@@ -301,27 +326,37 @@ ISR(USART_UDRE_vect)
 	tx_tail = (uint8_t)((tx_tail + 1U) & (TX_BUF_SIZE - 1U));
 }
 
-static void UART_Puts(const char *s)
+static void UART_Put(char c)
 {
-	while (*s) {
-		uint8_t next = (uint8_t)((tx_head + 1U) & (TX_BUF_SIZE - 1U));
-		if (next == tx_tail) break;
-		tx_buf[tx_head] = *s++;
-		tx_head = next;
-	}
+	uint8_t next = (uint8_t)((tx_head + 1U) & (TX_BUF_SIZE - 1U));
+	if (next == tx_tail) return;            // buffer full: dropped
+	tx_buf[tx_head] = c;
+	tx_head = next;
 	UCSR0B |= (1 << UDRIE0);
 }
 
-// printf style, integers only (no %f on AVR).
-static void UART_Printf(const char *fmt, ...)
+// The message texts stay in FLASH (PSTR): in RAM they took more than half
+// of the 2 KB and left too little stack. UART_Puts("...") and
+// UART_Printf("...", ...) below are macros that add the PSTR.
+static void UART_Puts_P(const char *s_P)
 {
-	char b[100];
-	va_list ap;
-	va_start(ap, fmt);
-	vsnprintf(b, sizeof(b), fmt, ap);
-	va_end(ap);
-	UART_Puts(b);
+	char c;
+	while ((c = (char)pgm_read_byte(s_P++)) != 0) UART_Put(c);
 }
+
+// printf style, integers only (no %f on AVR). %s arguments are RAM strings.
+static void UART_Printf_P(const char *fmt_P, ...)
+{
+	char b[80];
+	va_list ap;
+	va_start(ap, fmt_P);
+	vsnprintf_P(b, sizeof(b), fmt_P, ap);
+	va_end(ap);
+	for (const char *s = b; *s; s++) UART_Put(*s);
+}
+
+#define UART_Puts(s)            UART_Puts_P(PSTR(s))
+#define UART_Printf(fmt, ...)   UART_Printf_P(PSTR(fmt), ##__VA_ARGS__)
 
 /* ============================================================
    LIFT FAN (on/off)
@@ -771,12 +806,16 @@ static const char *phase = "SPOOL";     // telemetry
 static uint8_t n_rot = 0;               // 90 deg rotations done
 // impact
 static bool near_wall = false;          // last US reading ahead < IMPACT_NEAR_CM
+static bool slide_hit = false;          // impact while braking
 static uint8_t impact_n = 0;
 // rotation
 static int8_t fan_sign = TURN_FAN_SIGN; // fan side to rotate toward a side (learned)
 static float turn_alpha = TURN_ALPHA_INIT_DPS2;     // learned rotation braking
+static float yaw_acc = 0.0f;            // yaw acceleration, deg/s^2 (filtered)
 static bool coast_on = false;
 static float coast_r0 = 0.0f, coast_yaw0 = 0.0f, coast_dir = 0.0f;
+static float coast_lag = 0.0f;          // part of the coast due to the lag (deg)
+static float coast_rend = 0.0f;         // rate once the lag is over (deg/s)
 static uint32_t t_coast = 0;
 
 static void Coast_Update(void);
@@ -791,6 +830,11 @@ static bool Tick(void)
 	t_now = now;
 
 	IMU_Update(axis_hdg);
+	// Yaw acceleration (deg/s^2, + = yaw rate increasing), low-passed.
+	static float rate_prev = 0.0f;
+	float acc = (imu.rate_dps - rate_prev) * (1000.0f / (float)LOOP_MS);
+	rate_prev = imu.rate_dps;
+	yaw_acc += YAW_ACC_FILTER * (acc - yaw_acc);
 	uint8_t c = US_Count();
 	us_new = (c != us_seen);
 	us_seen = c;
@@ -880,6 +924,7 @@ static void Wait_Still(bool watch_us, float hdg, uint32_t min_ms)
 				us_prev = fwd_ok ? fwd : -1.0f;
 			}
 			us_still = !fwd_ok || steady >= 2U;
+			if (Impact_Check()) slide_hit = true;   // slid into the wall
 		}
 		bool imu_still = fabsf(imu.rate_dps) < STILL_RATE_DPS &&
 		                 fabsf(imu.a_fwd_g) < STILL_ACC_G && fabsf(imu.a_lat_g) < STILL_ACC_G;
@@ -898,8 +943,10 @@ static void Wait_Still(bool watch_us, float hdg, uint32_t min_ms)
    BRAKE: lift + thrust off (skirt drags) until still
    ============================================================ */
 // Returns the distance ahead once still (US_NONE_CM if unknown).
-// Learns the braking deceleration brake_a from the slide.
-static float Brake(float hdg, const char *why)
+// Learns the braking deceleration brake_a from the slide, except when the
+// slide ended on the wall (hit = impact already detected, or one during the
+// slide, or stopped closer than WALL_CONTACT_CM): then brake earlier next time.
+static float Brake(float hdg, const char *why, bool hit)
 {
 	phase = "BRAKE";
 	Lift_Set(false);
@@ -909,10 +956,17 @@ static float Brake(float hdg, const char *why)
 	UART_Printf("Brake (%s) d=%d v=%d slide=%d a=%d\r\n", why, (int)d0,
 	            (int)(v0 * 100.0f), (int)Slide_Cm(v0), (int)(brake_a * 100.0f));
 
+	slide_hit = false;
 	Wait_Still(true, hdg, BRAKE_MIN_MS);
-
 	bool known = fwd_ok && fwd < US_NONE_CM;
-	if (known && d0 < US_NONE_CM && v0 > 0.3f) {
+	if (slide_hit || (known && fwd < WALL_CONTACT_CM)) hit = true;
+
+	if (hit) {
+		// The wall cut the slide short: do not learn from it, brake earlier.
+		brake_a *= IMPACT_BRAKE_FACTOR;
+		if (brake_a < BRAKE_A_MIN) brake_a = BRAKE_A_MIN;
+		UART_Printf("Hit the wall: braking estimate lowered, a=%d\r\n", (int)(brake_a * 100.0f));
+	} else if (known && d0 < US_NONE_CM && v0 > 0.3f) {
 		float slide_m = (d0 - fwd) * 0.01f - v0 * BRAKE_LAG_S;
 		if (slide_m > 0.02f) {
 			float a = v0 * v0 / (2.0f * slide_m);
@@ -936,9 +990,13 @@ static float Look_Side(int8_t s, float hdg)
 	Look_Wait();
 	float d = US_ReadCm();
 	float dev = AngleDiff(imu.yaw_deg + beam_cmd, hdg + (float)s * 90.0f);
-	if (d >= US_NONE_CM) d = 400.0f;
-	else                 d *= cosf(dev * DEG2RAD);
-	UART_Printf("  side %d: %d cm\r\n", (int)s, (int)d);
+	if (d >= US_NONE_CM) {
+		d = 0.0f;                           // no echo: blocked (see SCAN settings)
+		UART_Printf("  side %d: no echo -> blocked\r\n", (int)s);
+	} else {
+		d *= cosf(dev * DEG2RAD);
+		UART_Printf("  side %d: %d cm\r\n", (int)s, (int)d);
+	}
 	return d;
 }
 
@@ -946,36 +1004,61 @@ static float Look_Side(int8_t s, float hdg)
    SCAN: which side has the most free way
    ============================================================ */
 // Returns +1 / -1, or 0 when no side is free (end of the run).
-static int8_t Scan(float hdg)
+// expect != 0 (crossing end, the U-turn continues that way): taken if it is
+// free, else the other side if that one is free.
+static int8_t Scan(float hdg, int8_t expect)
 {
 	phase = "SCAN";
 	Lift_Set(false);
 	Thrust(0);
-	// Never sweep the servo while the craft still moves (IMU).
+	// Never sweep the servo while the craft still moves (IMU), then a
+	// little extra so the rotation / slide is surely over.
 	Wait_Still(false, 0.0f, 0U);
+	Wait_Ms(SCAN_DELAY_MS);
 	// Look first at the side the fan is already nearer to (shorter swing).
 	int8_t first = (beam_cmd >= 0.0f) ? 1 : -1;
 	float d_first = Look_Side(first, hdg);
 	float d_second = Look_Side((int8_t)-first, hdg);
-	float best = (d_first > d_second) ? d_first : d_second;
-	if (best <= SIDE_OPEN_MIN_CM) {
-		UART_Printf("No free way (best %d cm)\r\n", (int)best);
-		return 0;
+	float d_pos = (first > 0) ? d_first : d_second;   // side +1
+	float d_neg = (first > 0) ? d_second : d_first;   // side -1
+	bool free_pos = d_pos > SIDE_OPEN_MIN_CM, free_neg = d_neg > SIDE_OPEN_MIN_CM;
+
+	int8_t side = 0;
+	if (expect != 0 && ((expect > 0) ? free_pos : free_neg)) {
+		side = expect;
+	} else if (free_pos || free_neg) {
+		side = (d_pos >= d_neg) ? 1 : -1;   // the most free way
+		if (expect != 0) UART_Puts("Expected side blocked: other side\r\n");
 	}
-	int8_t side = (d_first >= d_second) ? first : (int8_t)-first;
-	UART_Printf("Free way: side %d (%d cm)\r\n", (int)side, (int)best);
+	if (side == 0) UART_Printf("No free way (+1: %d, -1: %d cm)\r\n", (int)d_pos, (int)d_neg);
+	else           UART_Printf("Free way: side %d (+1: %d, -1: %d cm)\r\n", (int)side, (int)d_pos, (int)d_neg);
 	return side;
 }
 
 /* ============================================================
    ROTATE 90 deg
    ============================================================ */
-// Angle (deg) the craft will still rotate after lift + thrust are cut,
-// from the yaw rate r toward the target (deg/s). Rotating away: 0.
-static float Turn_Lead(float r)
+// Coast model, from the IMU yaw rate r and yaw acceleration a, both signed
+// TOWARD the target (r > 0: turning the right way; a > 0: still speeding
+// up). During the lag the fans still push: if it is speeding up, the rate
+// keeps growing to r_end = r + a * lag; then the skirt brakes it at alpha.
+//     lag part  = r * lag + a * lag^2 / 2       (a counted only if > 0)
+//     brake part = r_end^2 / (2 * alpha)
+static void Coast_Model(float r, float a, float *lag_part, float *r_end)
+{
+	if (a < 0.0f) a = 0.0f;
+	*lag_part = r * TURN_LAG_S + 0.5f * a * TURN_LAG_S * TURN_LAG_S;
+	*r_end = r + a * TURN_LAG_S;
+}
+
+// Angle (deg) the craft will still rotate after lift + thrust are cut.
+// Turning away from the target (r <= 0): 0.
+static float Turn_Lead(float r, float a)
 {
 	if (r <= 0.0f) return 0.0f;
-	float lead = r * TURN_LAG_S + r * r / (2.0f * turn_alpha);
+	float lag_part, r_end;
+	Coast_Model(r, a, &lag_part, &r_end);
+	float lead = lag_part + r_end * r_end / (2.0f * turn_alpha);
 	return (lead > TURN_LEAD_MAX_DEG) ? TURN_LEAD_MAX_DEG : lead;
 }
 
@@ -985,12 +1068,13 @@ static void Coast_Start(void)
 	coast_r0 = fabsf(imu.rate_dps);
 	coast_dir = (imu.rate_dps >= 0.0f) ? 1.0f : -1.0f;
 	coast_yaw0 = imu.yaw_deg;
+	Coast_Model(coast_r0, coast_dir * yaw_acc, &coast_lag, &coast_rend);
 	t_coast = t_now;
 	coast_on = (coast_r0 >= 20.0f);         // learn only from a real spin
 }
 
 // Once the rotation has stopped, the angle covered since the cut gives the
-// real braking: coast = r0 * lag + r0^2 / (2 alpha).
+// real braking: coast = lag part + r_end^2 / (2 alpha).
 static void Coast_Update(void)
 {
 	if (!coast_on) return;
@@ -998,9 +1082,9 @@ static void Coast_Update(void)
 	if (!stopped && (uint32_t)(t_now - t_coast) < COAST_MAX_MS) return;
 	coast_on = false;
 	float coast = coast_dir * (imu.yaw_deg - coast_yaw0);
-	float brake_part = coast - coast_r0 * TURN_LAG_S;
+	float brake_part = coast - coast_lag;
 	if (stopped && brake_part > 2.0f) {
-		float a = coast_r0 * coast_r0 / (2.0f * brake_part);
+		float a = coast_rend * coast_rend / (2.0f * brake_part);
 		if (a < TURN_ALPHA_MIN_DPS2) a = TURN_ALPHA_MIN_DPS2;
 		if (a > TURN_ALPHA_MAX_DPS2) a = TURN_ALPHA_MAX_DPS2;
 		turn_alpha = 0.5f * turn_alpha + 0.5f * a;
@@ -1013,16 +1097,16 @@ static void Coast_Update(void)
 	            (int)coast_r0, (int)coast, (unsigned)(t_now - t_coast), (int)turn_alpha);
 }
 
-// One spin in place toward target, in direction side (+1 / -1 = the way
-// yaw must change): lift on, fan at a full 90 deg, thrust; lift + thrust cut
-// when the yaw rate says the coast will end on the target; waits until the
-// rotation has stopped (IMU).
+// One spin in place toward target (raw, unwrapped yaw value), in direction
+// side (+1 / -1 = the way yaw must change): lift on, fan at a full 90 deg,
+// thrust; lift + thrust cut when the yaw rate says the coast will end on
+// the target; waits until the rotation has stopped (IMU).
 static void Spin(int8_t side, float target)
 {
 	phase = "ROTATE";
 	float sgn = (float)side;
 	// Small correction: less thrust, it would overshoot at full power.
-	uint8_t pwm = (fabsf(AngleDiff(target, imu.yaw_deg)) < TURN_FINE_DEG)
+	uint8_t pwm = (fabsf(target - imu.yaw_deg) < TURN_FINE_DEG)
 	              ? TURN_FINE_PWM : THRUST_TURN_PWM;
 
 	// Lift on, fan swung to a full 90 deg; thrust once the skirt is up and
@@ -1035,26 +1119,29 @@ static void Spin(int8_t side, float target)
 	Beam_Set(beam, 90.0f);
 	Wait_Ms(wait);
 
-	float rem0 = sgn * AngleDiff(target, imu.yaw_deg);
-	UART_Printf("Rotate to %d: %d deg to go\r\n", (int)side, (int)rem0);
-	bool flipped = false;
+	float rem0 = sgn * (target - imu.yaw_deg);
+	UART_Printf("Spin %d: %d deg to go\r\n", (int)side, (int)rem0);
+	float rem_ref = rem0;                   // wrong-way check reference
+	uint8_t flips = 0;
 	uint32_t t0 = t_now, t_stall = t_now, t_push_end = 0;
 	float yaw_stall = imu.yaw_deg;
 
 	while (Tick()) {
-		float rem = sgn * AngleDiff(target, imu.yaw_deg);    // deg still to turn
+		float rem = sgn * (target - imu.yaw_deg);            // deg still to turn
 		float r = sgn * imu.rate_dps;                         // + = toward the target
 
-		// Turning the wrong way: the fan must be on the other side (kept
-		// for the next rotations).
-		if (!flipped && rem > rem0 + TURN_WRONG_DEG) {
-			flipped = true;
+		// Clearly turning the wrong way under thrust (not a wobble from the
+		// lift fan starting): the fan must be on the other side (kept for
+		// the next rotations). Checked again after a flip.
+		if (flips < 2U && rem > rem_ref + TURN_WRONG_DEG && r < -TURN_WRONG_DPS) {
+			flips++;
 			fan_sign = (int8_t)-fan_sign;
 			beam = -beam;
+			rem_ref = rem;
 			UART_Printf("Wrong way: fan side flipped (%d)\r\n", (int)fan_sign);
 		}
 		// Cut when the coast will carry it to the target.
-		if (rem <= TURN_DONE_DEG || rem <= Turn_Lead(r)) break;
+		if (rem <= TURN_DONE_DEG || rem <= Turn_Lead(r, sgn * yaw_acc)) break;
 		if ((uint32_t)(t_now - t0) > TURN_TIMEOUT_MS) {
 			UART_Puts("Rotate timeout\r\n");
 			break;
@@ -1084,8 +1171,9 @@ static void Spin(int8_t side, float target)
 
 	// Cut lift + thrust: the skirt friction stops the rotation on the target.
 	float r_cut = sgn * imu.rate_dps;
-	UART_Printf("Cut: %d deg to go, r=%d, lead=%d\r\n",
-	            (int)(sgn * AngleDiff(target, imu.yaw_deg)), (int)r_cut, (int)Turn_Lead(r_cut));
+	UART_Printf("Cut: %d deg to go, r=%d, acc=%d, lead=%d\r\n",
+	            (int)(sgn * (target - imu.yaw_deg)), (int)r_cut, (int)(sgn * yaw_acc),
+	            (int)Turn_Lead(r_cut, sgn * yaw_acc));
 	Thrust(0);
 	Lift_Set(false);
 	Coast_Start();
@@ -1094,25 +1182,39 @@ static void Spin(int8_t side, float target)
 	Wait_Still(false, 0.0f, 0U);
 }
 
-// Rotates in place until the IMU yaw is within TURN_OK_DEG of target:
-// spin, coast, check, correct (either way) - never anything else until done.
+// Rotates in place to the ABSOLUTE target angle: yaw is integrated from
+// the one calibration at the start (never reset), headings are that start
+// direction + n * 90 deg, so target - yaw is the rotation still to do (raw,
+// no +-180 wrap: an over-turn is seen as one). Spin, coast, check, correct
+// (either way) until within TURN_OK_DEG - nothing else meanwhile.
 static void Rotate_To(float target)
 {
+	float yaw0 = imu.yaw_deg;
 	for (uint8_t k = 0; k < TURN_MAX_SPINS && !run_over; k++) {
-		float err = AngleDiff(target, imu.yaw_deg);
+		float err = target - imu.yaw_deg;                    // still to rotate
 		if (fabsf(err) <= TURN_OK_DEG) break;
-		if (k > 0) UART_Printf("Correction: %d deg\r\n", (int)err);
+		if (k > 0) UART_Printf("Correction: yaw %d, target %d, %d to go\r\n",
+		                       (int)imu.yaw_deg, (int)target, (int)err);
 		Spin((err > 0.0f) ? 1 : -1, target);
 	}
-	UART_Printf("Rotated: %d deg off the heading\r\n", (int)AngleDiff(imu.yaw_deg, target));
+	UART_Printf("Rotated %d deg: yaw %d -> %d (target %d)\r\n", (int)(imu.yaw_deg - yaw0),
+	            (int)yaw0, (int)imu.yaw_deg, (int)target);
+	Wait_Ms(ROT_END_DELAY_MS);              // rotation surely over before anything else
 }
 
-// Rotates 90 deg toward side (+1 / -1). Returns the new heading,
-// hdg + side * 90 exactly (the rotation error does not add up).
+// Rotates 90 deg toward side (+1 / -1) from heading hdg (absolute, same
+// frame as the yaw). Returns the new heading: hdg + side * 90 exactly, so
+// the rotation error does not add up; if the IMU says the turn really
+// ended on another quarter, the heading follows the IMU.
 static float Rotate90(int8_t side, float hdg)
 {
 	float target = hdg + (float)side * 90.0f;
 	Rotate_To(target);
+	float n = floorf((imu.yaw_deg - hdg) / 90.0f + 0.5f);  // quarter turns done from hdg
+	if ((int)n != (int)side) {
+		UART_Printf("Warning: ended %d x 90 deg from the heading (wanted %d)\r\n", (int)n, (int)side);
+		return hdg + n * 90.0f;
+	}
 	return target;
 }
 
@@ -1128,7 +1230,7 @@ static void Recentre(float hdg)
 	Thrust(0);
 	float dm = Look_Side(-1, hdg);
 	float dp = Look_Side(1, hdg);
-	if (dm >= 400.0f || dp >= 400.0f || fabsf(dp - dm) * 0.5f < REPOS_MIN_OFF_CM) {
+	if (dm <= 0.0f || dp <= 0.0f || fabsf(dp - dm) * 0.5f < REPOS_MIN_OFF_CM) {
 		UART_Puts("Re-centre: no move\r\n");
 		return;
 	}
@@ -1213,11 +1315,11 @@ static bool Cruise(float hdg)
 			}
 			if (Impact_Check()) {
 				UART_Printf("IMPACT afwd=%d\r\n", (int)(imu.a_fwd_g * 100.0f));
-				Brake(hdg, "impact");
+				Brake(hdg, "impact", true);
 				return !run_over;
 			}
 			if (creep && in > CREEP_MAX_MS) {
-				Brake(hdg, "creep timeout");
+				Brake(hdg, "creep timeout", false);
 				return !run_over;
 			}
 			if (!fresh || !us_new) continue;
@@ -1228,7 +1330,7 @@ static bool Cruise(float hdg)
 
 			// Wall: cut early by the predicted slide, so it STOPS at the distance.
 			if (fwd < US_NONE_CM && fwd - Slide_Cm(v_close) <= US_CRUISE_STOP_CM) {
-				float d = Brake(hdg, creep ? "creep" : "wall");
+				float d = Brake(hdg, creep ? "creep" : "wall", false);
 				if (run_over) return false;
 				if (d < US_NONE_CM && d > US_CRUISE_STOP_CM + STOP_TOL_CM && tries < MAX_TRIES) {
 					tries++;                // stopped short: creep the rest
@@ -1351,16 +1453,37 @@ int main(void)
 	}
 #else
 	Spool();
-	float hdg = 0.0f;                       // start heading = yaw 0 (calibration)
+	float hdg = 0.0f;                       // heading being driven (yaw 0 = start)
+	float lane_hdg = 0.0f;                  // heading of the current lane
+	uint8_t n_uturns = 0;
 	const char *why = "run time";
 	while (!run_over) {
 		if (!Cruise(hdg)) break;            // stopped US_CRUISE_STOP_CM from a wall
-		if (n_rot >= TOTAL_ROTATIONS) { why = "all rotations done"; break; }
-		int8_t side = Scan(hdg);            // side with the most free way
+
+		// U-turn progress, from the headings the IMU rotations gave:
+		// ~0 = in a lane (lane end), ~+-90 = crossing (half of the U-turn).
+		float progress = AngleDiff(hdg, lane_hdg);
+		bool lane_end = fabsf(progress) < 45.0f;
+		if (lane_end && n_uturns >= TOTAL_UTURNS) { why = "all U-turns done"; break; }
+		// Lane end: no preference, the most free way. Crossing end (90 of
+		// the U-turn done): the other 90 the SAME way completes the 180,
+		// unless the scan sees that side blocked.
+		int8_t expect = lane_end ? 0 : ((progress > 0.0f) ? 1 : -1);
+		int8_t side = Scan(hdg, expect);
 		if (run_over) break;
 		if (side == 0) { why = "no free way"; break; }
-		hdg = Rotate90(side, hdg);          // exactly hdg +- 90
+		if (lane_end) UART_Printf("Lane end: first 90 to %d\r\n", (int)side);
+		else          UART_Printf("Crossing end: second 90 to %d (U-turn at %d)\r\n",
+		                          (int)side, (int)progress);
+		hdg = Rotate90(side, hdg);
 		n_rot++;
+		float turned = AngleDiff(hdg, lane_hdg);
+		if (fabsf(turned) > 135.0f) {
+			// 180 from the old lane: in the new lane.
+			lane_hdg = hdg;
+			n_uturns++;
+			UART_Printf("U-turn %u done\r\n", (unsigned)n_uturns);
+		}
 	}
 	Finish(why);
 #endif
