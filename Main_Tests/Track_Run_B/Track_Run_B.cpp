@@ -9,7 +9,8 @@
  *           the predicted slide (measured speed, learned braking), so the
  *           craft STOPS there. Stopped too far: creep (slow) the rest.
  *           Stalled on the way (speed ~0, e.g. rubbing a side wall):
- *           re-centre in the lane with a REPOS_ANGLE_DEG diagonal.
+ *           sweep all fan angles, move toward the clearest valid way,
+ *           back onto the heading, cruise on.
  *   At a LANE END (heading = lane heading):
  *   SCAN    craft resting: look left and right (fan + US at +-90 deg).
  *           The side with the most free way is chosen.
@@ -157,7 +158,7 @@
        slide = v * BRAKE_LAG_S + v^2 / (2 * brake_a)
    v measured with the US, brake_a learned after every stop.
    ============================================================ */
-#define US_CRUISE_STOP_CM       40.0f       // wanted REST distance from the wall
+#define US_CRUISE_STOP_CM       35.0f       // wanted REST distance from the wall
 #define STOP_TOL_CM             12.0f       // stopped farther than STOP + TOL: creep
 #define CREEP_MAX_MS            5000U
 #define MAX_TRIES               3U          // creep attempts per wall
@@ -229,6 +230,11 @@
 // more than TURN_OK_DEG off -> another (correction) spin toward the target.
 // CRUISE only starts once the IMU says the rotation is done.
 #define TURN_OK_DEG             5.0f
+#define TURN_CRUISE_MAX_DEG     120.0f      // over-turn never spun back right away;
+                                            // turned up to this: CRUISE steering takes
+                                            // it out. More: look ahead, wall < STOP ->
+                                            // second turn, else spin back to the heading.
+                                            // An under-turn is always corrected.
 #define TURN_MAX_SPINS          5U
 #define TURN_FINE_DEG           30.0f       // error below this: gentler correction
 #define TURN_FINE_PWM           170U
@@ -237,10 +243,15 @@
                                             // fan side (a short wobble when the
                                             // lift fan starts must not flip it)
 #define TURN_TIMEOUT_MS         5000U
-#define TURN_STALL_MS           700U        // heading moved less than TURN_STALL_DEG
-#define TURN_STALL_DEG          4.0f        // in this time: stuck
-#define TURN_PUSH_BEAM_DEG      45.0f       // unstick: less fan angle, more push
-#define TURN_PUSH_MS            400U
+// Stuck while rotating (the only wall check during a rotation): yaw
+// changed less than TURN_STALL_DEG in TURN_STALL_MS under thrust -> stop,
+// get off the wall (forward), then rotate on toward the target.
+#define TURN_STALL_MS           1000U
+#define TURN_STALL_DEG          3.0f
+#define ROT_STUCK_CRUISE_DEG    45.0f       // stuck after rotating less than this (from
+                                            // the start of the rotation): escape + keep
+                                            // rotating; more: stop, CRUISE steers onto
+                                            // the target angle
 #define COAST_STOP_DPS          5.0f        // rotation below this = stopped
 #define COAST_MAX_MS            1500U       // coast measured this long at most (learning
                                             // only; the run waits for Wait_Still)
@@ -255,24 +266,36 @@
 #define IMPACT_NEAR_CM          90.0f       // only believed when the last US reading
                                             // said the wall was this close (the 1-3 mm
                                             // obstacle strips also jolt the craft)
+// Stuck while rotating (TURN_STALL_*): go forward a little to get off the
+// wall, then finish the rotation.
+#define ROT_ESC_PWM            170U        // forward escape thrust
+#define ROT_ESC_CM              15.0f       // drive this much closer to the wall ahead
+#define ROT_ESC_MIN_CM          25.0f       // ... but never closer than this
+#define ROT_ESC_MAX_MS          1500U       // escape drive time limit
 
 /* ============================================================
    RE-CENTRING (stalled in CRUISE, e.g. rubbing a side wall)
    After REPOS_AFTER_MS of cruise: speed below REPOS_V_STALL_MPS for
-   REPOS_HOLD_MS -> stop, measure both sides, drive toward the side with
-   the most room at REPOS_ANGLE_DEG until the US (looking diagonally at
-   that wall) says the craft is centred:
-       beam distance * sin(angle) <= (left + right) / 2
+   REPOS_HOLD_MS -> stop, sweep the US over all fan angles, rotate toward
+   the direction with the longest VALID clear distance (an echo; no echo
+   is not trusted), drive REPOS_MOVE_CM that way, rotate back, cruise on.
    ============================================================ */
 #define REPOS_ENABLE            1
-#define REPOS_AFTER_MS          2000U
+#define REPOS_AFTER_MS          3000U
 #define REPOS_V_STALL_MPS       0.10f
-#define REPOS_HOLD_MS           1800U       // stalled this long before the side scan
-#define REPOS_ANGLE_DEG         30.0f
-#define REPOS_V_MPS             0.25f
-#define REPOS_MIN_OFF_CM        8.0f        // already this close to the centre: no move
+#define REPOS_HOLD_MS           3000U       // stalled this long before the sweep
+#define REPOS_SWEEP_MAX_DEG     90.0f       // sweep -max..+max around the nose
+#define REPOS_SWEEP_STEP_DEG    15.0f
+#define REPOS_VALID_MIN_CM      5.0f        // shorter readings are not valid
+#define REPOS_MOVE_CM           30.0f       // drive this far toward the clear way
+#define REPOS_GAP_CM            25.0f       // ... but stop this far from what it sees
+#define REPOS_V_MPS             0.3f
 #define REPOS_MIN_FWD_CM        50.0f       // only while the wall ahead is farther
 #define REPOS_MAX_MS            3000U
+#define REPOS_ACC_G             0.1f       // stall only counted while the forward accel
+                                            // (filtered) stays below this: steady or
+                                            // slowing, not still speeding up
+#define ACC_FWD_FILTER          0.1f        // low-pass of the forward accel (per 10 ms)
 #define REPOS_MAX_PER_CRUISE    3U
 
 /* ============================================================
@@ -309,6 +332,8 @@
    ============================================================ */
 static volatile char tx_buf[TX_BUF_SIZE];
 static volatile uint8_t tx_head = 0, tx_tail = 0;
+static FILE uart_out;                       // printf stream into tx_buf
+static int UART_Stream_Put(char c, FILE *f);
 
 static void UART_Init(void)
 {
@@ -317,6 +342,7 @@ static void UART_Init(void)
 	UCSR0A = (1 << U2X0);
 	UCSR0B = (1 << TXEN0);
 	UCSR0C = (1 << UCSZ01) | (1 << UCSZ00);
+	fdev_setup_stream(&uart_out, UART_Stream_Put, NULL, _FDEV_SETUP_WRITE);
 }
 
 ISR(USART_UDRE_vect)
@@ -345,14 +371,22 @@ static void UART_Puts_P(const char *s_P)
 }
 
 // printf style, integers only (no %f on AVR). %s arguments are RAM strings.
+// The one formatting helper for every message: the characters go straight
+// into the UART ring buffer through a stdio stream, so there is no format
+// buffer at all (the old 80-byte stack buffer is gone).
+static int UART_Stream_Put(char c, FILE *f)
+{
+	(void)f;
+	UART_Put(c);
+	return 0;
+}
+
 static void UART_Printf_P(const char *fmt_P, ...)
 {
-	char b[80];
 	va_list ap;
 	va_start(ap, fmt_P);
-	vsnprintf_P(b, sizeof(b), fmt_P, ap);
+	vfprintf_P(&uart_out, fmt_P, ap);
 	va_end(ap);
-	for (const char *s = b; *s; s++) UART_Put(*s);
 }
 
 #define UART_Puts(s)            UART_Puts_P(PSTR(s))
@@ -812,6 +846,7 @@ static uint8_t impact_n = 0;
 static int8_t fan_sign = TURN_FAN_SIGN; // fan side to rotate toward a side (learned)
 static float turn_alpha = TURN_ALPHA_INIT_DPS2;     // learned rotation braking
 static float yaw_acc = 0.0f;            // yaw acceleration, deg/s^2 (filtered)
+static float acc_fwd = 0.0f;            // forward acceleration, g (filtered, + = speeding up)
 static bool coast_on = false;
 static float coast_r0 = 0.0f, coast_yaw0 = 0.0f, coast_dir = 0.0f;
 static float coast_lag = 0.0f;          // part of the coast due to the lag (deg)
@@ -835,6 +870,7 @@ static bool Tick(void)
 	float acc = (imu.rate_dps - rate_prev) * (1000.0f / (float)LOOP_MS);
 	rate_prev = imu.rate_dps;
 	yaw_acc += YAW_ACC_FILTER * (acc - yaw_acc);
+	acc_fwd += ACC_FWD_FILTER * (imu.a_fwd_g - acc_fwd);
 	uint8_t c = US_Count();
 	us_new = (c != us_seen);
 	us_seen = c;
@@ -1101,7 +1137,10 @@ static void Coast_Update(void)
 // side (+1 / -1 = the way yaw must change): lift on, fan at a full 90 deg,
 // thrust; lift + thrust cut when the yaw rate says the coast will end on
 // the target; waits until the rotation has stopped (IMU).
-static void Spin(int8_t side, float target)
+// stuck_check: TURN mode only (the rotation-stuck check); off for the
+// rotations of the cruise re-centre (cruise-stuck algorithm).
+// Returns true if it got stuck (stopped).
+static bool Spin(int8_t side, float target, bool stuck_check)
 {
 	phase = "ROTATE";
 	float sgn = (float)side;
@@ -1123,7 +1162,7 @@ static void Spin(int8_t side, float target)
 	UART_Printf("Spin %d: %d deg to go\r\n", (int)side, (int)rem0);
 	float rem_ref = rem0;                   // wrong-way check reference
 	uint8_t flips = 0;
-	uint32_t t0 = t_now, t_stall = t_now, t_push_end = 0;
+	uint32_t t0 = t_now, t_stall = t_now;
 	float yaw_stall = imu.yaw_deg;
 
 	while (Tick()) {
@@ -1147,25 +1186,23 @@ static void Spin(int8_t side, float target)
 			break;
 		}
 
-		// Stall: heading not moving -> push with a smaller fan angle.
-		float b = beam;
-		if (t_push_end != 0) {
-			if ((int32_t)(t_now - t_push_end) >= 0) {
-				t_push_end = 0;
-				t_stall = t_now;
-				yaw_stall = imu.yaw_deg;
-			} else {
-				b = (beam > 0.0f ? 1.0f : -1.0f) * TURN_PUSH_BEAM_DEG;
-			}
-		} else if ((uint32_t)(t_now - t_stall) >= TURN_STALL_MS) {
-			if (fabsf(imu.yaw_deg - yaw_stall) < TURN_STALL_DEG) {
-				t_push_end = t_now + TURN_PUSH_MS;
-				UART_Puts("Stall: push\r\n");
+		// Stuck: the yaw changed less than TURN_STALL_DEG in the last
+		// TURN_STALL_MS under thrust -> stop; Rotate_To gets off the wall
+		// and goes on toward the target.
+		if (stuck_check && (uint32_t)(t_now - t_stall) >= TURN_STALL_MS) {
+			float moved = fabsf(imu.yaw_deg - yaw_stall);
+			if (moved < TURN_STALL_DEG) {
+				UART_Printf("STUCK while rotating (%d deg in %u ms): %d deg to go\r\n",
+				            (int)moved, (unsigned)TURN_STALL_MS, (int)rem);
+				Thrust(0);
+				Lift_Set(false);
+				Wait_Still(false, 0.0f, 0U);
+				return true;
 			}
 			t_stall = t_now;
 			yaw_stall = imu.yaw_deg;
 		}
-		Beam_Set(b, 90.0f);
+		Beam_Set(beam, 90.0f);
 		Thrust(pwm);
 	}
 
@@ -1180,6 +1217,40 @@ static void Spin(int8_t side, float target)
 	// Rotation really over (IMU still) before the error is checked or
 	// anything else starts. The US looks sideways here: IMU only.
 	Wait_Still(false, 0.0f, 0U);
+	return false;
+}
+
+// After a hit while rotating: drive straight ahead (current nose) a little
+// to get off the wall, then stop. Skipped if the way ahead is blocked.
+static void Rot_Escape(void)
+{
+	phase = "ESCAPE";
+	float h = imu.yaw_deg;
+	axis_hdg = h;
+	Look_Start(0.0f, CRUISE_MAX_BEAM_DEG, t_now);
+	Look_Wait();
+	float d0 = US_ReadCm();
+	if (d0 >= US_NONE_CM || d0 <= ROT_ESC_MIN_CM + 5.0f) {
+		UART_Printf("Escape: ahead %d cm, no room\r\n", (d0 >= US_NONE_CM) ? -1 : (int)d0);
+		return;
+	}
+	float stop = d0 - ROT_ESC_CM;
+	if (stop < ROT_ESC_MIN_CM) stop = ROT_ESC_MIN_CM;
+	UART_Printf("Escape: ahead %d cm, forward to %d\r\n", (int)d0, (int)stop);
+	Lift_Set(true);
+	Speed_Reset();
+	uint32_t t0 = t_now;
+	while (Tick()) {
+		uint32_t in = t_now - t0;
+		Beam_Set(Steer(h, h), CRUISE_MAX_BEAM_DEG);
+		Thrust((in >= RELIFT_MS) ? ROT_ESC_PWM : 0U);
+		if (in > RELIFT_MS + ROT_ESC_MAX_MS) break;
+		if (!us_new || !fwd_ok) continue;
+		Speed_Add(fwd, t_now);
+		float v_trust = (sp_n >= 3U) ? v_close : 0.0f;
+		if (fwd - Slide_Cm(v_trust) <= stop) break;
+	}
+	Brake(h, "escape", false);
 }
 
 // Rotates in place to the ABSOLUTE target angle: yaw is integrated from
@@ -1187,15 +1258,34 @@ static void Spin(int8_t side, float target)
 // direction + n * 90 deg, so target - yaw is the rotation still to do (raw,
 // no +-180 wrap: an over-turn is seen as one). Spin, coast, check, correct
 // (either way) until within TURN_OK_DEG - nothing else meanwhile.
-static void Rotate_To(float target)
+// turn_mode: a TURN (90 deg turn, spin back after an over-turn) -> the
+// rotation-stuck check is on. false: re-centre rotation (CRUISE), no check.
+static void Rotate_To(float target, bool turn_mode)
 {
 	float yaw0 = imu.yaw_deg;
+	float dir = (target - yaw0 >= 0.0f) ? 1.0f : -1.0f;      // way of the turn
 	for (uint8_t k = 0; k < TURN_MAX_SPINS && !run_over; k++) {
 		float err = target - imu.yaw_deg;                    // still to rotate
 		if (fabsf(err) <= TURN_OK_DEG) break;
+		// Over-turn: never spun back here (the caller decides: small ->
+		// CRUISE steering takes it out, big -> look ahead).
+		if (k > 0 && dir * err < 0.0f) {
+			UART_Printf("Over-turn %d deg\r\n", (int)(-dir * err));
+			break;
+		}
 		if (k > 0) UART_Printf("Correction: yaw %d, target %d, %d to go\r\n",
 		                       (int)imu.yaw_deg, (int)target, (int)err);
-		Spin((err > 0.0f) ? 1 : -1, target);
+		if (Spin((err > 0.0f) ? 1 : -1, target, turn_mode)) {
+			// Stuck. Little done yet: get off the wall and keep rotating.
+			// Most of it done: stop here, the CRUISE steering takes the
+			// heading (still the target angle) the rest of the way.
+			float done = dir * (imu.yaw_deg - yaw0);
+			if (done >= ROT_STUCK_CRUISE_DEG) {
+				UART_Printf("Stuck after %d deg: cruise steers the rest\r\n", (int)done);
+				break;
+			}
+			Rot_Escape();                   // off the wall, then on toward the target
+		}
 	}
 	UART_Printf("Rotated %d deg: yaw %d -> %d (target %d)\r\n", (int)(imu.yaw_deg - yaw0),
 	            (int)yaw0, (int)imu.yaw_deg, (int)target);
@@ -1203,46 +1293,74 @@ static void Rotate_To(float target)
 }
 
 // Rotates 90 deg toward side (+1 / -1) from heading hdg (absolute, same
-// frame as the yaw). Returns the new heading: hdg + side * 90 exactly, so
-// the rotation error does not add up; if the IMU says the turn really
-// ended on another quarter, the heading follows the IMU.
-static float Rotate90(int8_t side, float hdg)
+// frame as the yaw). The new heading is ALWAYS the target IMU angle
+// hdg + side * 90 (the rotation error does not add up; CRUISE steers onto
+// it). *turned = how far it really rotated from hdg toward side (IMU).
+static float Rotate90(int8_t side, float hdg, float *turned)
 {
 	float target = hdg + (float)side * 90.0f;
-	Rotate_To(target);
-	float n = floorf((imu.yaw_deg - hdg) / 90.0f + 0.5f);  // quarter turns done from hdg
-	if ((int)n != (int)side) {
-		UART_Printf("Warning: ended %d x 90 deg from the heading (wanted %d)\r\n", (int)n, (int)side);
-		return hdg + n * 90.0f;
-	}
+	Rotate_To(target, true);
+	*turned = (float)side * (imu.yaw_deg - hdg);
 	return target;
+}
+
+// Distance (cm) ahead along heading hdg, craft resting (lift off).
+// US_NONE_CM when nothing is in range (open).
+static float Look_Ahead(float hdg)
+{
+	phase = "LOOK";
+	axis_hdg = hdg;
+	Look_Start(AngleDiff(hdg, imu.yaw_deg), CRUISE_MAX_BEAM_DEG, t_now);
+	Look_Wait();
+	float d = US_ReadCm();
+	if (d < US_NONE_CM) d *= cosf(AngleDiff(imu.yaw_deg + beam_cmd, hdg) * DEG2RAD);
+	return d;
 }
 
 /* ============================================================
    RE-CENTRING (stalled in the lane)
    ============================================================ */
-// Stop, measure both sides, drive diagonally toward the centre. The
-// caller then starts the cruise again.
+// Stop, sweep the US over every fan angle, go toward the direction with the
+// longest valid clear distance, then back onto hdg. The caller then starts
+// the cruise again.
 static void Recentre(float hdg)
 {
 	phase = "RECENTRE";
 	Lift_Set(false);
 	Thrust(0);
-	float dm = Look_Side(-1, hdg);
-	float dp = Look_Side(1, hdg);
-	if (dm <= 0.0f || dp <= 0.0f || fabsf(dp - dm) * 0.5f < REPOS_MIN_OFF_CM) {
-		UART_Puts("Re-centre: no move\r\n");
+	Wait_Still(false, 0.0f, 0U);
+
+	// Sweep from the side the fan is already on (shorter swing).
+	float step = (beam_cmd >= 0.0f) ? -REPOS_SWEEP_STEP_DEG : REPOS_SWEEP_STEP_DEG;
+	float b = (beam_cmd >= 0.0f) ? REPOS_SWEEP_MAX_DEG : -REPOS_SWEEP_MAX_DEG;
+	float best_d = 0.0f, best_dir = 0.0f;
+	uint8_t n = (uint8_t)(2.0f * REPOS_SWEEP_MAX_DEG / REPOS_SWEEP_STEP_DEG + 0.5f) + 1U;
+	for (uint8_t i = 0; i < n && !run_over; i++, b += step) {
+		Look_Start(b, 90.0f, t_now);
+		Look_Wait();
+		float d = US_ReadCm();
+		float dir = imu.yaw_deg + beam_cmd;             // absolute direction looked at
+		bool valid = d < US_NONE_CM && d >= REPOS_VALID_MIN_CM;
+		UART_Printf("  %d deg: %d cm\r\n", (int)AngleDiff(dir, hdg), valid ? (int)d : -1);
+		if (valid && d > best_d) { best_d = d; best_dir = dir; }
+	}
+	if (run_over) return;
+	if (best_d <= REPOS_GAP_CM + 5.0f) {
+		UART_Puts("Re-centre: no clear way\r\n");
 		return;
 	}
-	int8_t s = (dp > dm) ? 1 : -1;          // side with the most room
-	// Centred = that side's gap shrinks to (dm + dp) / 2. Driving at
-	// REPOS_ANGLE_DEG, the US looks diagonally at that same wall:
-	// side gap = beam distance * sin(angle).
-	float stop_cm = 0.5f * (dm + dp) / sinf(REPOS_ANGLE_DEG * DEG2RAD);
-	float rhdg = hdg + (float)s * REPOS_ANGLE_DEG;
-	UART_Printf("Re-centre to %d: off %d cm, stop at beam %d cm\r\n",
-	            (int)s, (int)(fabsf(dp - dm) * 0.5f), (int)stop_cm);
+	float stop_cm = best_d - REPOS_MOVE_CM;
+	if (stop_cm < REPOS_GAP_CM) stop_cm = REPOS_GAP_CM;
+	UART_Printf("Re-centre: clearest %d deg (%d cm), drive to %d cm\r\n",
+	            (int)AngleDiff(best_dir, hdg), (int)best_d, (int)stop_cm);
 
+	// Nose toward it (the cruise steering only reaches CRUISE_MAX_BEAM_DEG).
+	if (fabsf(AngleDiff(best_dir, imu.yaw_deg)) > CRUISE_MAX_BEAM_DEG)
+		Rotate_To(imu.yaw_deg + AngleDiff(best_dir, imu.yaw_deg), false);
+	if (run_over) return;
+	phase = "RECENTRE";
+
+	float rhdg = best_dir;
 	axis_hdg = rhdg;
 	Lift_Set(true);
 	Look_Start(AngleDiff(rhdg, imu.yaw_deg), CRUISE_MAX_BEAM_DEG, t_now);
@@ -1262,11 +1380,16 @@ static void Recentre(float hdg)
 		if (!us_new || !fwd_ok) continue;
 		Speed_Add(fwd, t_now);
 		if (thrust != 0U) pwm = Drive_Speed(pwm, REPOS_V_MPS);
-		if (fwd < US_NONE_CM && fwd - Slide_Cm(v_close) <= stop_cm) {
-			UART_Printf("Re-centred: beam %d cm\r\n", (int)fwd);
+		float v_trust = (sp_n >= 3U) ? v_close : 0.0f;
+		if (fwd < US_NONE_CM && fwd - Slide_Cm(v_trust) <= stop_cm) {
+			UART_Printf("Re-centred: %d cm\r\n", (int)fwd);
 			break;
 		}
 	}
+	Brake(rhdg, "re-centre", false);
+	if (run_over) return;
+	// Back onto the lane heading before the cruise restarts.
+	if (fabsf(AngleDiff(hdg, imu.yaw_deg)) > CRUISE_ALIGN_DEG) Rotate_To(hdg, false);
 	axis_hdg = hdg;
 }
 
@@ -1329,7 +1452,10 @@ static bool Cruise(float hdg)
 			if (creep && thrust != 0U) pwm = Drive_Speed(pwm, CREEP_V_MPS);
 
 			// Wall: cut early by the predicted slide, so it STOPS at the distance.
-			if (fwd < US_NONE_CM && fwd - Slide_Cm(v_close) <= US_CRUISE_STOP_CM) {
+			// The speed is only trusted from 3 readings: 2 readings 60 ms
+			// apart gave a false 0.49 m/s right after the line-up.
+			float v_trust = (sp_n >= 3U) ? v_close : 0.0f;
+			if (fwd < US_NONE_CM && fwd - Slide_Cm(v_trust) <= US_CRUISE_STOP_CM) {
 				float d = Brake(hdg, creep ? "creep" : "wall", false);
 				if (run_over) return false;
 				if (d < US_NONE_CM && d > US_CRUISE_STOP_CM + STOP_TOL_CM && tries < MAX_TRIES) {
@@ -1341,8 +1467,11 @@ static bool Cruise(float hdg)
 			}
 #if REPOS_ENABLE
 			// Stalled (full thrust, hardly closing on the wall): re-centre.
+			// Only while not accelerating (|accel| under the threshold, or
+			// slowing): a craft still picking up speed is not stalled.
+			bool not_accel = fabsf(acc_fwd) < REPOS_ACC_G || acc_fwd < 0.0f;
 			if (!creep && in > REPOS_AFTER_MS && sp_n >= 3U && fwd < US_NONE_CM &&
-			    fwd > REPOS_MIN_FWD_CM && v_close < REPOS_V_STALL_MPS &&
+			    fwd > REPOS_MIN_FWD_CM && v_close < REPOS_V_STALL_MPS && not_accel &&
 			    repos_n < REPOS_MAX_PER_CRUISE) {
 				if (t_slow == 0) t_slow = t_now;
 				else if ((uint32_t)(t_now - t_slow) >= REPOS_HOLD_MS) {
@@ -1438,7 +1567,7 @@ int main(void)
 #if APP_MODE == 1
 	// Bench: fans off, beam held on heading 0 (with the drift correction).
 	phase = "BENCH";
-	(void)Spool; (void)Finish; (void)Cruise; (void)Scan; (void)Rotate90;
+	(void)Spool; (void)Finish; (void)Cruise; (void)Scan; (void)Rotate90; (void)Look_Ahead;
 	while (1) {
 		Tick();
 		Beam_Set(Steer(Lat_Offset(), 0.0f), CRUISE_MAX_BEAM_DEG);
@@ -1457,8 +1586,9 @@ int main(void)
 	float lane_hdg = 0.0f;                  // heading of the current lane
 	uint8_t n_uturns = 0;
 	const char *why = "run time";
+	int8_t forced = 0;                      // != 0: next turn that way, no cruise / scan
 	while (!run_over) {
-		if (!Cruise(hdg)) break;            // stopped US_CRUISE_STOP_CM from a wall
+		if (forced == 0 && !Cruise(hdg)) break;     // stopped US_CRUISE_STOP_CM from a wall
 
 		// U-turn progress, from the headings the IMU rotations gave:
 		// ~0 = in a lane (lane end), ~+-90 = crossing (half of the U-turn).
@@ -1468,17 +1598,36 @@ int main(void)
 		// Lane end: no preference, the most free way. Crossing end (90 of
 		// the U-turn done): the other 90 the SAME way completes the 180,
 		// unless the scan sees that side blocked.
-		int8_t expect = lane_end ? 0 : ((progress > 0.0f) ? 1 : -1);
-		int8_t side = Scan(hdg, expect);
-		if (run_over) break;
-		if (side == 0) { why = "no free way"; break; }
-		if (lane_end) UART_Printf("Lane end: first 90 to %d\r\n", (int)side);
-		else          UART_Printf("Crossing end: second 90 to %d (U-turn at %d)\r\n",
-		                          (int)side, (int)progress);
-		hdg = Rotate90(side, hdg);
+		int8_t side;
+		if (forced != 0) {
+			side = forced;                  // over-turned onto a close wall
+			forced = 0;
+			UART_Printf("Second 90 to %d right away\r\n", (int)side);
+		} else {
+			int8_t expect = lane_end ? 0 : ((progress > 0.0f) ? 1 : -1);
+			side = Scan(hdg, expect);
+			if (run_over) break;
+			if (side == 0) { why = "no free way"; break; }
+			if (lane_end) UART_Printf("Lane end: first 90 to %d\r\n", (int)side);
+			else          UART_Printf("Crossing end: second 90 to %d (U-turn at %d)\r\n",
+			                          (int)side, (int)progress);
+		}
+		float turned;
+		hdg = Rotate90(side, hdg, &turned);
 		n_rot++;
-		float turned = AngleDiff(hdg, lane_hdg);
-		if (fabsf(turned) > 135.0f) {
+		if (turned > TURN_CRUISE_MAX_DEG) {
+			// Turned too far for the cruise steering: wall close ahead ->
+			// straight into the second turn (same way); else spin back to
+			// the target heading, then cruise.
+			float d = Look_Ahead(hdg);
+			if (run_over) break;
+			if (d < US_CRUISE_STOP_CM) forced = side;
+			UART_Printf("Over-turn (%d deg), ahead %d cm: %S\r\n", (int)turned,
+			            (d >= US_NONE_CM) ? -1 : (int)d,
+			            forced ? PSTR("second turn") : PSTR("back to the heading"));
+			if (!forced) Rotate_To(hdg, true);
+		}
+		if (fabsf(AngleDiff(hdg, lane_hdg)) > 135.0f) {
 			// 180 from the old lane: in the new lane.
 			lane_hdg = hdg;
 			n_uturns++;
