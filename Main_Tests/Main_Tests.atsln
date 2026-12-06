@@ -9,6 +9,10 @@ Project("{E66E83B9-2572-4076-B26E-6BE79FF3018A}") = "Test_Rotate", "Test_Rotate\
 EndProject
 Project("{E66E83B9-2572-4076-B26E-6BE79FF3018A}") = "Test_Manual", "Test_Manual\Test_Manual.cppproj", "{28DB1A9B-0CFE-4261-8365-F902910233E3}"
 EndProject
+Project("{E66E83B9-2572-4076-B26E-6BE79FF3018A}") = "Track_Run", "Track_Run\Track_Run.cppproj", "{BCC22293-FD39-4C21-B991-4A9017C098DF}"
+EndProject
+Project("{E66E83B9-2572-4076-B26E-6BE79FF3018A}") = "Track_Run_B", "Track_Run_B\Track_Run_B.cppproj", "{CAD0C69F-48B7-4DCC-8E6E-756A10619C85}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|AVR = Debug|AVR
@@ -27,6 +31,14 @@ Global
 		{28DB1A9B-0CFE-4261-8365-F902910233E3}.Debug|AVR.Build.0 = Debug|AVR
 		{28DB1A9B-0CFE-4261-8365-F902910233E3}.Release|AVR.ActiveCfg = Release|AVR
 		{28DB1A9B-0CFE-4261-8365-F902910233E3}.Release|AVR.Build.0 = Release|AVR
+		{BCC22293-FD39-4C21-B991-4A9017C098DF}.Debug|AVR.ActiveCfg = Debug|AVR
+		{BCC22293-FD39-4C21-B991-4A9017C098DF}.Debug|AVR.Build.0 = Debug|AVR
+		{BCC22293-FD39-4C21-B991-4A9017C098DF}.Release|AVR.ActiveCfg = Release|AVR
+		{BCC22293-FD39-4C21-B991-4A9017C098DF}.Release|AVR.Build.0 = Release|AVR
+		{CAD0C69F-48B7-4DCC-8E6E-756A10619C85}.Debug|AVR.ActiveCfg = Debug|AVR
+		{CAD0C69F-48B7-4DCC-8E6E-756A10619C85}.Debug|AVR.Build.0 = Debug|AVR
+		{CAD0C69F-48B7-4DCC-8E6E-756A10619C85}.Release|AVR.ActiveCfg = Release|AVR
+		{CAD0C69F-48B7-4DCC-8E6E-756A10619C85}.Release|AVR.Build.0 = Release|AVR
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE

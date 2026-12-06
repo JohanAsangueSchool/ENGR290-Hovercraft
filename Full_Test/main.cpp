@@ -60,7 +60,7 @@
    1 = bench test: fans OFF, servo performs heading hold, US + IMU
        printed. Use it to check every sign below before running.
    ============================================================ */
-#define APP_MODE                1
+#define APP_MODE                0
 
 /* ============================================================
    PINS
@@ -149,8 +149,16 @@
 #define I_MAX_DEG               15.0f   // integral clamp (servo deg)
 #define I_ZONE_DEG              10.0f   // integrate only when |error| below
 
-// Side-drift cancellation: aim slightly into the drift.
-#define LAT_CORR_ENABLE         0       // off for now (no lateral displacement)
+// Side-drift cancellation: aim the thrust slightly into the drift.
+// The side speed is measured along the LANE (held heading), not the hull,
+// so a hull that is yawed off the heading does not fake a drift.
+// CRUISE_HOLD_SENSOR 1: the fan (+ US beam) is offset from the heading.
+// CRUISE_HOLD_SENSOR 0: the hull set point is offset.
+// This damps the drift SPEED; it cannot bring the craft back to its line
+// (no sensor measures the side position).
+// Check in APP_MODE 1: slide the craft LEFT on the bench (no rotation):
+// vlat must go positive and the fan must turn so it would pull RIGHT.
+#define LAT_CORR_ENABLE         1
 #define K_LAT_DEG_PER_MPS       40.0f   // heading offset per m/s of side speed
 #define LAT_MAX_DEG             8.0f
 #define LAT_LEAK_TAU_S          1.5f    // leaky integrator (kills accel drift)
@@ -337,7 +345,7 @@ typedef struct {
 	float rate_dps;     // + = turning left
 	float a_lat_g;      // + = accelerating to the left
 	float a_fwd_g;
-	float v_lat_mps;    // leaky estimate, + = drifting left
+	float v_lat_mps;    // leaky estimate, + = drifting left of the LANE axis
 } imu_t;
 
 static volatile uint32_t ms_ticks = 0;
@@ -793,7 +801,9 @@ static void MPU_Calibrate(void)
 	imu.v_lat_mps = 0.0f;
 }
 
-static void IMU_Update(void)
+// lane_hdg_deg: heading of the lane axis (the heading being held); the side
+// speed is estimated perpendicular to it.
+static void IMU_Update(float lane_hdg_deg)
 {
 	int16_t a[3], gz;
 	if (!mpu_ok || !MPU_Read(a, &gz)) return;
@@ -807,7 +817,10 @@ static void IMU_Update(void)
 	imu.a_lat_g = (float)ACC_LAT_SIGN * ((float)a[ACC_LAT_AXIS] - acc_bias_lat) / ACC_LSB_PER_G;
 	imu.a_fwd_g = (float)ACC_FWD_SIGN * ((float)a[ACC_FWD_AXIS] - acc_bias_fwd) / ACC_LSB_PER_G;
 
-	float al = imu.a_lat_g;
+	// Rotate body accelerations into the lane frame. Hull yawed e to the left
+	// of the lane: body forward has a lane-left component sin(e).
+	float e = (imu.yaw_deg - lane_hdg_deg) * 0.0174533f;
+	float al = imu.a_lat_g * cosf(e) + imu.a_fwd_g * sinf(e);
 	if (fabsf(al) < LAT_DEADBAND_G) al = 0.0f;
 	// Leaky integrator: v' = a - v/tau  (accelerometer drift cannot build up)
 	imu.v_lat_mps += (al * GRAVITY - imu.v_lat_mps / LAT_LEAK_TAU_S) * DT_S;
@@ -816,22 +829,25 @@ static void IMU_Update(void)
 /* ============================================================
    HEADING CONTROL
    ============================================================ */
+// Heading offset (deg, + = left) that aims the thrust into the side drift.
+// Drifting left (v > 0) -> aim slightly right (negative offset).
+static float Lat_Offset_Deg(void)
+{
+#if LAT_CORR_ENABLE
+	float off = -K_LAT_DEG_PER_MPS * imu.v_lat_mps;
+	if (off >  LAT_MAX_DEG) off =  LAT_MAX_DEG;
+	if (off < -LAT_MAX_DEG) off = -LAT_MAX_DEG;
+	return off;
+#else
+	return 0.0f;
+#endif
+}
+
 // Returns the servo command (deg, + = turn left).
 static float Heading_Control(float target_deg, bool use_lat, bool integrate)
 {
 	float target = target_deg;
-
-#if LAT_CORR_ENABLE
-	if (use_lat) {
-		// Drifting left (v > 0) -> aim slightly right (negative offset).
-		float off = -K_LAT_DEG_PER_MPS * imu.v_lat_mps;
-		if (off >  LAT_MAX_DEG) off =  LAT_MAX_DEG;
-		if (off < -LAT_MAX_DEG) off = -LAT_MAX_DEG;
-		target += off;
-	}
-#else
-	(void)use_lat;
-#endif
+	if (use_lat) target += Lat_Offset_Deg();
 
 	float err = target - imu.yaw_deg;
 
@@ -909,9 +925,9 @@ int main(void)
 		uint32_t now = millis();
 		if ((uint32_t)(now - t_loop) >= LOOP_MS) {
 			t_loop += LOOP_MS;
-			IMU_Update();
+			IMU_Update(0.0f);
 			(void)US_Update(now);
-			Servo_Set(Heading_Control(0.0f, false, false), SERVO_MAX_DEG);
+			Servo_Set(Heading_Control(0.0f, true, false), SERVO_MAX_DEG);
 		}
 		if ((uint32_t)(now - t_tel) >= 250U) {
 			t_tel = now;
@@ -976,7 +992,7 @@ int main(void)
 		t_loop += LOOP_MS;
 		if ((uint32_t)(now - t_loop) > 5U * LOOP_MS) t_loop = now;  // resync
 
-		IMU_Update();
+		IMU_Update(heading);
 		bool us_new = US_Update(now);
 
 		if (RUN_MAX_MS != 0UL && st != ST_DONE && (uint32_t)(now - t_run) >= RUN_MAX_MS) {
@@ -1025,8 +1041,11 @@ int main(void)
 				if (hull_fix) {
 					servo = Heading_Control(target, false, false);   // bring the hull back
 				} else {
-					// Beam direction = yaw + US_BEAM_SIGN * servo = heading.
-					servo = (float)US_BEAM_SIGN * hull_err;
+					// Beam (and thrust) direction = yaw + US_BEAM_SIGN * servo
+					// = heading + side-drift offset (<= LAT_MAX_DEG, well inside
+					// US_VALID_MAX_BEAM_DEG; US_ForwardCm projects it with cos).
+					float off = (in_state > LAT_SETTLE_MS) ? Lat_Offset_Deg() : 0.0f;
+					servo = (float)US_BEAM_SIGN * (hull_err + off);
 				}
 			}
 #else
