@@ -166,6 +166,12 @@
                                             // off the axis (it would see a side wall)
 #define US_FRESH_PINGS          4U          // new pings after a servo move (median of 3)
 
+// CRUISE_USE_SPEED 1: cut early by the slide predicted from the US speed
+// (v * BRAKE_LAG_S + v^2 / 2a, a learned after every stop).
+// 0: cut a fixed CRUISE_FIXED_SLIDE_CM before the stop distance, no
+// learning (the speed is still measured for the stall detection).
+#define CRUISE_USE_SPEED        1
+#define CRUISE_FIXED_SLIDE_CM   20.0f
 #define BRAKE_A_INIT            1.0f        // m/s^2 (cautious: stopping short only
                                             // costs a creep, a late brake a wall hit)
 #define BRAKE_A_MIN             0.4f
@@ -215,6 +221,12 @@
    turn_alpha is LEARNED after every rotation from the gyro (angle covered
    between the cut and the stop).
    ============================================================ */
+// TURN_USE_RATE 1: cut when the coast predicted from the IMU yaw rate and
+// yaw acceleration reaches the target (turn_alpha learned every turn).
+// 0: cut a fixed TURN_FIXED_LEAD_DEG before the target (at most half of
+// the spin, so small corrections still move), no learning.
+#define TURN_USE_RATE           1
+#define TURN_FIXED_LEAD_DEG     30.0f
 #define TURN_BEAM_DEG           90.0f       // fan angle while rotating (full)
 #define TURN_DONE_DEG           3.0f        // remaining angle: cut anyway
 #define TURN_LAG_S              0.25f
@@ -246,8 +258,10 @@
 // Stuck while rotating (the only wall check during a rotation): yaw
 // changed less than TURN_STALL_DEG in TURN_STALL_MS under thrust -> stop,
 // get off the wall (forward), then rotate on toward the target.
-#define TURN_STALL_MS           1000U
-#define TURN_STALL_DEG          3.0f
+#define TURN_STALL_MS           250U
+#define TURN_SPINUP_MS          1000U       // first window starts this long after thrust
+                                            // on (fan spin-up: ~0 deg moved, not stuck)
+#define TURN_STALL_DEG          0.25f
 #define ROT_STUCK_CRUISE_DEG    45.0f       // stuck after rotating less than this (from
                                             // the start of the rotation): escape + keep
                                             // rotating; more: stop, CRUISE steers onto
@@ -284,7 +298,7 @@
 #define REPOS_AFTER_MS          3000U
 #define REPOS_V_STALL_MPS       0.10f
 #define REPOS_HOLD_MS           3000U       // stalled this long before the sweep
-#define REPOS_SWEEP_MAX_DEG     90.0f       // sweep -max..+max around the nose
+#define REPOS_SWEEP_MAX_DEG     60.0f       // sweep -max..+max around the nose
 #define REPOS_SWEEP_STEP_DEG    15.0f
 #define REPOS_VALID_MIN_CM      5.0f        // shorter readings are not valid
 #define REPOS_MOVE_CM           30.0f       // drive this far toward the clear way
@@ -465,9 +479,18 @@ static void Beam_Set(float beam, float limit)
    ============================================================ */
 #define US_NONE             0xFFFFU
 
+// Only IN-RANGE echoes are kept (last 3). Out-of-range pings (no echo or
+// > US_RANGE_MAX_CM) are ignored, unless US_OOR_RUN of them come in a row:
+// then the distance IS out of range.
+#define US_RANGE_MAX_CM     400U
+#define US_OOR_RUN          3U
 static volatile uint16_t us_echo[3] = { US_NONE, US_NONE, US_NONE };
 static volatile uint8_t us_idx = 0;
-static volatile uint8_t us_count = 0;       // +1 per ping result
+static volatile uint8_t us_valid_n = 0;     // in-range echoes stored (0..3)
+static volatile uint8_t us_oor = 0;         // out-of-range pings in a row
+static volatile uint8_t us_count = 0;       // +1 per ping (servo look timing)
+static volatile uint8_t us_res = 0;         // +1 per USED result (in-range echo, or
+                                            // out of range confirmed): "new reading"
 static volatile uint32_t echo_rise = 0;
 static volatile bool echo_rise_seen = false;
 static volatile bool echo_got = false;
@@ -490,9 +513,31 @@ static uint32_t T1_Ticks(void)
 
 static void US_Store(uint16_t w)
 {
-	us_echo[us_idx] = w;
-	us_idx = (uint8_t)((us_idx + 1U) % 3U);
+	if (w == US_NONE || w / 58U > US_RANGE_MAX_CM) {
+		if (us_oor < 255U) us_oor++;            // ignored (unless it lasts)
+		if (us_oor >= US_OOR_RUN) us_res++;     // confirmed: out of range
+	} else {
+		us_oor = 0;
+		us_echo[us_idx] = w;
+		us_idx = (uint8_t)((us_idx + 1U) % 3U);
+		if (us_valid_n < 3U) us_valid_n++;
+		us_res++;
+	}
 	us_count++;
+}
+
+// Count of used results (changes = a new reading for the logic).
+static uint8_t US_Results(void)
+{
+	uint8_t c;
+	ATOMIC_BLOCK(ATOMIC_RESTORESTATE) { c = us_res; }
+	return c;
+}
+
+// Forget the stored echoes (the beam moved: they are from elsewhere).
+static void US_Clear(void)
+{
+	ATOMIC_BLOCK(ATOMIC_RESTORESTATE) { us_valid_n = 0; us_oor = 0; }
 }
 
 ISR(INT1_vect)
@@ -539,17 +584,28 @@ static void US_Init(void)
 	TIMSK2 = (1 << OCIE2A);
 }
 
-// Median of the last 3 pings (1 miss ignored), 999 = nothing in range.
+// Median of the last in-range echoes (up to 3). 999 = out of range
+// (US_OOR_RUN out-of-range pings in a row) or no echo yet.
 static float US_ReadCm(void)
 {
-	uint16_t e[3], v[3];
-	uint8_t n = 0;
-	ATOMIC_BLOCK(ATOMIC_RESTORESTATE) { e[0] = us_echo[0]; e[1] = us_echo[1]; e[2] = us_echo[2]; }
-	for (uint8_t i = 0; i < 3; i++)
-		if (e[i] != US_NONE && e[i] / 58U <= 400U) v[n++] = e[i];
+	uint16_t v[3];
+	uint8_t n, oor, idx;
+	ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
+		n = us_valid_n; oor = us_oor; idx = us_idx;
+		v[0] = us_echo[0]; v[1] = us_echo[1]; v[2] = us_echo[2];
+	}
+	if (oor >= US_OOR_RUN || n == 0) return US_NONE_CM;
+	// Keep the n newest (the ring writes at idx next).
+	if (n < 3) {
+		uint16_t t[2];
+		for (uint8_t i = 0; i < n; i++) t[i] = v[(uint8_t)((idx + 3U - 1U - i) % 3U)];
+		v[0] = t[0];
+		if (n == 2) v[1] = t[1];
+	}
 	uint16_t m;
-	if (n < 2) return US_NONE_CM;
-	if (n == 2) {
+	if (n == 1) {
+		m = v[0];
+	} else if (n == 2) {
 		m = (uint16_t)(((uint32_t)v[0] + v[1]) / 2U);
 	} else {
 		uint16_t a = v[0], b = v[1], c = v[2];
@@ -591,7 +647,12 @@ static void Look_Start(float beam, float limit, uint32_t now)
 static bool Look_Done(uint32_t now)
 {
 	if ((int32_t)(now - look_ready_ms) < 0) return false;
-	if (!look_marked) { look_mark = US_Count(); look_marked = true; return false; }
+	if (!look_marked) {
+		US_Clear();                             // echoes from the old direction out
+		look_mark = US_Count();
+		look_marked = true;
+		return false;
+	}
 	return (uint8_t)(US_Count() - look_mark) >= US_FRESH_PINGS;
 }
 
@@ -871,7 +932,7 @@ static bool Tick(void)
 	rate_prev = imu.rate_dps;
 	yaw_acc += YAW_ACC_FILTER * (acc - yaw_acc);
 	acc_fwd += ACC_FWD_FILTER * (imu.a_fwd_g - acc_fwd);
-	uint8_t c = US_Count();
+	uint8_t c = US_Results();
 	us_new = (c != us_seen);
 	us_seen = c;
 	fwd = US_NONE_CM;
@@ -997,7 +1058,9 @@ static float Brake(float hdg, const char *why, bool hit)
 	bool known = fwd_ok && fwd < US_NONE_CM;
 	if (slide_hit || (known && fwd < WALL_CONTACT_CM)) hit = true;
 
-	if (hit) {
+	if (!CRUISE_USE_SPEED) {
+		if (hit) UART_Puts("Hit the wall (fixed slide: no learning)\r\n");
+	} else if (hit) {
 		// The wall cut the slide short: do not learn from it, brake earlier.
 		brake_a *= IMPACT_BRAKE_FACTOR;
 		if (brake_a < BRAKE_A_MIN) brake_a = BRAKE_A_MIN;
@@ -1098,6 +1161,21 @@ static float Turn_Lead(float r, float a)
 	return (lead > TURN_LEAD_MAX_DEG) ? TURN_LEAD_MAX_DEG : lead;
 }
 
+// Lead used by a spin: from the yaw rate (TURN_USE_RATE 1) or fixed (0,
+// at most half of the spin's starting angle rem0). r, a: yaw rate and
+// acceleration signed toward the target.
+static float Spin_Lead(float r, float a, float rem0)
+{
+#if TURN_USE_RATE
+	(void)rem0;
+	return Turn_Lead(r, a);
+#else
+	(void)r; (void)a; (void)Turn_Lead;
+	float lead = 0.5f * rem0;
+	return (lead > TURN_FIXED_LEAD_DEG) ? TURN_FIXED_LEAD_DEG : lead;
+#endif
+}
+
 // At the cut: start watching the coast to learn turn_alpha.
 static void Coast_Start(void)
 {
@@ -1142,7 +1220,7 @@ static void Coast_Update(void)
 // Returns true if it got stuck (stopped).
 static bool Spin(int8_t side, float target, bool stuck_check)
 {
-	phase = "ROTATE";
+	phase = stuck_check ? "ROTATE" : "RC-ROT";     // RC-ROT: re-centre rotation
 	float sgn = (float)side;
 	// Small correction: less thrust, it would overshoot at full power.
 	uint8_t pwm = (fabsf(target - imu.yaw_deg) < TURN_FINE_DEG)
@@ -1162,7 +1240,7 @@ static bool Spin(int8_t side, float target, bool stuck_check)
 	UART_Printf("Spin %d: %d deg to go\r\n", (int)side, (int)rem0);
 	float rem_ref = rem0;                   // wrong-way check reference
 	uint8_t flips = 0;
-	uint32_t t0 = t_now, t_stall = t_now;
+	uint32_t t0 = t_now, t_stall = t_now + TURN_SPINUP_MS;
 	float yaw_stall = imu.yaw_deg;
 
 	while (Tick()) {
@@ -1180,17 +1258,20 @@ static bool Spin(int8_t side, float target, bool stuck_check)
 			UART_Printf("Wrong way: fan side flipped (%d)\r\n", (int)fan_sign);
 		}
 		// Cut when the coast will carry it to the target.
-		if (rem <= TURN_DONE_DEG || rem <= Turn_Lead(r, sgn * yaw_acc)) break;
+		if (rem <= TURN_DONE_DEG || rem <= Spin_Lead(r, sgn * yaw_acc, rem0)) break;
 		if ((uint32_t)(t_now - t0) > TURN_TIMEOUT_MS) {
 			UART_Puts("Rotate timeout\r\n");
 			break;
 		}
 
-		// Stuck: the yaw changed less than TURN_STALL_DEG in the last
-		// TURN_STALL_MS under thrust -> stop; Rotate_To gets off the wall
-		// and goes on toward the target.
-		if (stuck_check && (uint32_t)(t_now - t_stall) >= TURN_STALL_MS) {
-			float moved = fabsf(imu.yaw_deg - yaw_stall);
+		// Stuck: the yaw advanced less than TURN_STALL_DEG TOWARD THE TARGET
+		// in the last TURN_STALL_MS under thrust (no move, or a move the
+		// wrong way) -> stop; Rotate_To gets off the wall and goes on toward
+		// the target. Not during the fan spin-up.
+		if ((int32_t)(t_now - t_stall) < 0) {
+			yaw_stall = imu.yaw_deg;        // first window starts after the spin-up
+		} else if (stuck_check && (uint32_t)(t_now - t_stall) >= TURN_STALL_MS) {
+			float moved = sgn * (imu.yaw_deg - yaw_stall);   // + = toward the target
 			if (moved < TURN_STALL_DEG) {
 				UART_Printf("STUCK while rotating (%d deg in %u ms): %d deg to go\r\n",
 				            (int)moved, (unsigned)TURN_STALL_MS, (int)rem);
@@ -1210,10 +1291,10 @@ static bool Spin(int8_t side, float target, bool stuck_check)
 	float r_cut = sgn * imu.rate_dps;
 	UART_Printf("Cut: %d deg to go, r=%d, acc=%d, lead=%d\r\n",
 	            (int)(sgn * (target - imu.yaw_deg)), (int)r_cut, (int)(sgn * yaw_acc),
-	            (int)Turn_Lead(r_cut, sgn * yaw_acc));
+	            (int)Spin_Lead(r_cut, sgn * yaw_acc, rem0));
 	Thrust(0);
 	Lift_Set(false);
-	Coast_Start();
+	if (TURN_USE_RATE) Coast_Start();       // learn turn_alpha (rate mode only)
 	// Rotation really over (IMU still) before the error is checked or
 	// anything else starts. The US looks sideways here: IMU only.
 	Wait_Still(false, 0.0f, 0U);
@@ -1333,7 +1414,10 @@ static void Recentre(float hdg)
 	// Sweep from the side the fan is already on (shorter swing).
 	float step = (beam_cmd >= 0.0f) ? -REPOS_SWEEP_STEP_DEG : REPOS_SWEEP_STEP_DEG;
 	float b = (beam_cmd >= 0.0f) ? REPOS_SWEEP_MAX_DEG : -REPOS_SWEEP_MAX_DEG;
-	float best_d = 0.0f, best_dir = 0.0f;
+	// Ranked by the progress it gives along the lane: distance * cos(angle
+	// from the heading), so near-heading ways win and a long, often bogus
+	// diagonal echo counts less.
+	float best_d = 0.0f, best_dir = 0.0f, best_score = 0.0f;
 	uint8_t n = (uint8_t)(2.0f * REPOS_SWEEP_MAX_DEG / REPOS_SWEEP_STEP_DEG + 0.5f) + 1U;
 	for (uint8_t i = 0; i < n && !run_over; i++, b += step) {
 		Look_Start(b, 90.0f, t_now);
@@ -1341,8 +1425,10 @@ static void Recentre(float hdg)
 		float d = US_ReadCm();
 		float dir = imu.yaw_deg + beam_cmd;             // absolute direction looked at
 		bool valid = d < US_NONE_CM && d >= REPOS_VALID_MIN_CM;
-		UART_Printf("  %d deg: %d cm\r\n", (int)AngleDiff(dir, hdg), valid ? (int)d : -1);
-		if (valid && d > best_d) { best_d = d; best_dir = dir; }
+		float score = valid ? d * cosf(AngleDiff(dir, hdg) * DEG2RAD) : 0.0f;
+		UART_Printf("  %d deg: %d cm (score %d)\r\n", (int)AngleDiff(dir, hdg),
+		            valid ? (int)d : -1, (int)score);
+		if (score > best_score) { best_score = score; best_d = d; best_dir = dir; }
 	}
 	if (run_over) return;
 	if (best_d <= REPOS_GAP_CM + 5.0f) {
@@ -1351,8 +1437,8 @@ static void Recentre(float hdg)
 	}
 	float stop_cm = best_d - REPOS_MOVE_CM;
 	if (stop_cm < REPOS_GAP_CM) stop_cm = REPOS_GAP_CM;
-	UART_Printf("Re-centre: clearest %d deg (%d cm), drive to %d cm\r\n",
-	            (int)AngleDiff(best_dir, hdg), (int)best_d, (int)stop_cm);
+	UART_Printf("Re-centre: best %d deg (%d cm, score %d), drive to %d cm\r\n",
+	            (int)AngleDiff(best_dir, hdg), (int)best_d, (int)best_score, (int)stop_cm);
 
 	// Nose toward it (the cruise steering only reaches CRUISE_MAX_BEAM_DEG).
 	if (fabsf(AngleDiff(best_dir, imu.yaw_deg)) > CRUISE_MAX_BEAM_DEG)
@@ -1455,7 +1541,8 @@ static bool Cruise(float hdg)
 			// The speed is only trusted from 3 readings: 2 readings 60 ms
 			// apart gave a false 0.49 m/s right after the line-up.
 			float v_trust = (sp_n >= 3U) ? v_close : 0.0f;
-			if (fwd < US_NONE_CM && fwd - Slide_Cm(v_trust) <= US_CRUISE_STOP_CM) {
+			float slide = CRUISE_USE_SPEED ? Slide_Cm(v_trust) : CRUISE_FIXED_SLIDE_CM;
+			if (fwd < US_NONE_CM && fwd - slide <= US_CRUISE_STOP_CM) {
 				float d = Brake(hdg, creep ? "creep" : "wall", false);
 				if (run_over) return false;
 				if (d < US_NONE_CM && d > US_CRUISE_STOP_CM + STOP_TOL_CM && tries < MAX_TRIES) {
@@ -1469,8 +1556,12 @@ static bool Cruise(float hdg)
 			// Stalled (full thrust, hardly closing on the wall): re-centre.
 			// Only while not accelerating (|accel| under the threshold, or
 			// slowing): a craft still picking up speed is not stalled.
+			// Out-of-range readings take no part in the decision (neither
+			// count toward a stall nor reset it).
 			bool not_accel = fabsf(acc_fwd) < REPOS_ACC_G || acc_fwd < 0.0f;
-			if (!creep && in > REPOS_AFTER_MS && sp_n >= 3U && fwd < US_NONE_CM &&
+			if (fwd >= US_NONE_CM) {
+				// ignored
+			} else if (!creep && in > REPOS_AFTER_MS && sp_n >= 3U &&
 			    fwd > REPOS_MIN_FWD_CM && v_close < REPOS_V_STALL_MPS && not_accel &&
 			    repos_n < REPOS_MAX_PER_CRUISE) {
 				if (t_slow == 0) t_slow = t_now;
@@ -1562,7 +1653,7 @@ int main(void)
 
 	t_loop = millis();
 	t_tel = t_run = t_now = t_loop;
-	us_seen = US_Count();
+	us_seen = US_Results();
 
 #if APP_MODE == 1
 	// Bench: fans off, beam held on heading 0 (with the drift correction).

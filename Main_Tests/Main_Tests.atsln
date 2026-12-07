@@ -13,6 +13,10 @@ Project("{E66E83B9-2572-4076-B26E-6BE79FF3018A}") = "Track_Run", "Track_Run\Trac
 EndProject
 Project("{E66E83B9-2572-4076-B26E-6BE79FF3018A}") = "Track_Run_B", "Track_Run_B\Track_Run_B.cppproj", "{CAD0C69F-48B7-4DCC-8E6E-756A10619C85}"
 EndProject
+Project("{E66E83B9-2572-4076-B26E-6BE79FF3018A}") = "Track_Cruise_A", "Track_Cruise_A\Track_Cruise_A.cppproj", "{BC756202-6A63-4E1E-92B4-ADE8FB438E3B}"
+EndProject
+Project("{E66E83B9-2572-4076-B26E-6BE79FF3018A}") = "Track_Run_C", "Track_Run_C\Track_Run_C.cppproj", "{BEAC6AA8-63A4-4E69-ADB9-52E10DC33155}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|AVR = Debug|AVR
@@ -39,6 +43,14 @@ Global
 		{CAD0C69F-48B7-4DCC-8E6E-756A10619C85}.Debug|AVR.Build.0 = Debug|AVR
 		{CAD0C69F-48B7-4DCC-8E6E-756A10619C85}.Release|AVR.ActiveCfg = Release|AVR
 		{CAD0C69F-48B7-4DCC-8E6E-756A10619C85}.Release|AVR.Build.0 = Release|AVR
+		{BC756202-6A63-4E1E-92B4-ADE8FB438E3B}.Debug|AVR.ActiveCfg = Debug|AVR
+		{BC756202-6A63-4E1E-92B4-ADE8FB438E3B}.Debug|AVR.Build.0 = Debug|AVR
+		{BC756202-6A63-4E1E-92B4-ADE8FB438E3B}.Release|AVR.ActiveCfg = Release|AVR
+		{BC756202-6A63-4E1E-92B4-ADE8FB438E3B}.Release|AVR.Build.0 = Release|AVR
+		{BEAC6AA8-63A4-4E69-ADB9-52E10DC33155}.Debug|AVR.ActiveCfg = Debug|AVR
+		{BEAC6AA8-63A4-4E69-ADB9-52E10DC33155}.Debug|AVR.Build.0 = Debug|AVR
+		{BEAC6AA8-63A4-4E69-ADB9-52E10DC33155}.Release|AVR.ActiveCfg = Release|AVR
+		{BEAC6AA8-63A4-4E69-ADB9-52E10DC33155}.Release|AVR.Build.0 = Release|AVR
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE

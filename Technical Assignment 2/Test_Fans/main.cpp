@@ -40,7 +40,7 @@ int main(void)
 	Servo_Init();
 	
     PORTD |= (1 << PD4);
-    Servo_SetAngle(0);
+    Servo_SetAngle(90);
 	OCR0A = 255;
 	
     while (0)
